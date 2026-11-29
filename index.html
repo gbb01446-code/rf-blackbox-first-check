@@ -57,7 +57,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 First Check v0.7</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 First Check v0.8</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7444,14 +7444,18 @@ function analyze(data) {
   // F excess (cyclic shared in PID mode 4: report per axis, action once)
   const fRoll = b.axes[0] && b.axes[0].fTest, fPitch = b.axes[1] && b.axes[1].fTest;
   const fWorst = [fRoll, fPitch].filter(Boolean).sort((a, c) => c.againstPct - a.againstPct)[0];
-  if (fWorst && fWorst.againstPct >= 60)
-    add(2, '可能性', 'フィードフォワード（F）が強すぎる疑い', `連続フリップ相当の区間で、I項がセットポイントと逆向きに張る割合が最大 ${fWorst.againstPct.toFixed(0)}% でした。本来この区間の I はほぼ 0 が理想です。`, '候補（単一変更テスト）：共有 cyclic F をまず -10% して同じ動きで再ログ。成功条件は I の逆行が減ること、悪化条件は入り出しのキレが鈍ること。');
+  if (fWorst && fWorst.againstPct >= 60) {
+    const fCur = s.rollPID ? s.rollPID[3] : null;
+    add(2, '可能性', 'フィードフォワード（F）が強すぎる疑い', `連続フリップ相当の区間で、I項がセットポイントと逆向きに張る割合が最大 ${fWorst.againstPct.toFixed(0)}% でした。本来この区間の I はほぼ 0 が理想です。`, fCur !== null && fCur !== undefined ? `候補（単一変更テスト）：共有 cyclic F（ベース値）を ${fCur} → ${fCur - 10} に下げて同じ動きで再ログ。成功条件は I の逆行が減ること、悪化条件は入り出しのキレが鈍ること。` : '候補（単一変更テスト）：共有 cyclic F をまず -10（例：100 → 90）下げて同じ動きで再ログ。成功条件は I の逆行が減ること、悪化条件は入り出しのキレが鈍ること。');
+  }
   // roll/pitch D = 0 with noise-parity estimate
+  const dStepByAxis = {};
   for (const [ax, other] of [[0, 1], [1, 0]]) {
     const pid = ax === 0 ? s.rollPID : s.pitchPID, oPid = other === 0 ? s.rollPID : s.pitchPID;
     if (pid && oPid && pid[2] === 0 && oPid[2] > 0 && b.noise[ax] > 0 && b.noise[other] > 0 && b.axes[other] && b.axes[other].dRms > 0) {
       const est = oPid[2] * b.noise[other] / b.noise[ax];
       const step = Math.max(5, Math.round(est / 5) * 5);
+      dStepByAxis[ax] = step;
       add(3, '可能性', `${ax === 0 ? 'ロール' : 'ピッチ'} D が 0 で未使用`, `ジャイロ微分ノイズは ${ax === 0 ? 'ロール' : 'ピッチ'} ${b.noise[ax].toFixed(2)} vs 相方 ${b.noise[other].toFixed(2)} deg/s/ms。相方の D=${oPid[2]} とノイズ等価になる値は約 ${est.toFixed(0)} です。`,
         `候補（単一変更テスト）：${ax === 0 ? 'ロール' : 'ピッチ'} D（ベース値）を 0 → ${step}。判定は次ログの axisD の立ち上がりとサーボのざわつき有無で。`);
     }
@@ -7460,7 +7464,7 @@ function analyze(data) {
   if (b.yawBands && b.yawBands.deepP95 > 1.4 * b.yawBands.midP95 && Math.abs(b.yawBands.deepIMean) > 150) {
     const cur = s.yawPrecomp ? s.yawPrecomp[1] : null;
     add(2, '可能性', 'ヨーが深いコレクティブで I に頼りすぎている', `ヨー誤差 P95 は中域 ${b.yawBands.midP95.toFixed(0)} に対して深いコレクティブで ${b.yawBands.deepP95.toFixed(0)} deg/s。I の平均は ${b.yawBands.deepIMean.toFixed(0)} まで張っています。`,
-      cur !== null ? `候補（単一変更テスト）：ヨー コレクティブ precomp（yaw_precomp の2番目、ベース値）を ${cur} → ${cur + 5}。成功条件は深域の誤差 P95 と I の張りが減ること。I 自体は上げないでください。` : '候補：ヨー コレクティブ precomp を一段上げる単一変更テスト。');
+      cur !== null ? `候補（単一変更テスト）：ヨー コレクティブ precomp（yaw_precomp の2番目、ベース値）を ${cur} → ${cur + 5}。成功条件は深域の誤差 P95 と I の張りが減ること。I 自体は上げないでください。` : '候補（単一変更テスト）：ヨー コレクティブ precomp（yaw_precomp の2番目、ベース値）を、現在値から +5。現在値はヘッダーから読めなかったため、変更前に RFSuite 等で現値を確認してください。成功条件は深域の誤差 P95 と I の張りが減ること。I 自体は上げないでください。');
   }
   // filter findings
   if (f3.axes) {
@@ -7471,7 +7475,7 @@ function analyze(data) {
       const nc = s.filters.dynNotchCount;
       const stepTxt = (nc !== null && nc >= 3)
         ? `まずは動的ノッチ数を ${nc} → ${Math.ceil(nc / 2)} に減らす単一変更テスト`
-        : (s.filters.gyroLpf ? `まずは gyro LPF を ${s.filters.gyroLpf} → ${s.filters.gyroLpf + 20} Hz に上げる単一変更テスト` : 'まずはフィルターを一段軽くする単一変更テスト');
+        : (s.filters.gyroLpf ? `まずは gyro LPF を ${s.filters.gyroLpf} → ${s.filters.gyroLpf + 20} Hz に上げる単一変更テスト` : 'まずはダイナミックノッチ数を半分に（例：6 → 3）するか、gyro LPF を +20 Hz する単一変更テスト（現在の設定値はヘッダーから読めなかったため、変更前に RFSuite 等で現値を確認してください）');
       add(3, '可能性', 'フィルターが重い割にノイズは静か（軽量化の余地）', `制御帯域 5-20Hz の群遅延は最大 ${maxDelay.toFixed(1)} ms。一方 filtered の高域ノイズは最大でも ${hfMax.toFixed(2)} deg/s と小さく、余裕があります。`,
         `候補：${stepTxt}。成功条件は遅延が減り高域ノイズが大きく増えないこと、撤回条件は 1/rev 残差やサーボジッタの増加です。`);
     }
@@ -7514,21 +7518,21 @@ function analyze(data) {
         lv === '良好' ? 'F は変えないでください。' : lv === '情報' ? '今は変えなくて大丈夫です。フリップの入り方に違和感があるときだけ見直してください。' : '上の候補（F を下げる単一変更テスト）を参照してください。'); }
     const pid = ax === 0 ? s.rollPID : ax === 1 ? s.pitchPID : s.yawPID;
     if (pid) chk('情報', `${axN[ax]}の D`, pid[2] > 0 ? `ベース D=${pid[2]}、飛行中の D項 RMS は ${(a.dRms || 0).toFixed(1)}。微分ノイズは ${b.noise[ax] !== null && b.noise[ax] !== undefined ? b.noise[ax].toFixed(2) + ' deg/s/ms' : '測定不能'}。` : `ベース D=0（未使用）。微分ノイズは ${b.noise[ax] !== null && b.noise[ax] !== undefined ? b.noise[ax].toFixed(2) + ' deg/s/ms' : '測定不能'} です。`,
-        pid[2] > 0 ? '今のままで大丈夫です。止まりで暴れる／サーボがざわつく症状が出たときだけ、下げ方向で見直してください。' : '止まりのキレが欲しいときだけ、上の候補のような小さい値から1つだけ試してください。それ以外は 0 のままで問題ありません。');
+        pid[2] > 0 ? '今のままで大丈夫です。止まりで暴れる／サーボがざわつく症状が出たときだけ、下げ方向で見直してください。' : (dStepByAxis[ax] !== undefined ? `止まりのキレが欲しいときだけ、上の候補の数値（0 → ${dStepByAxis[ax]}）で1つだけ試してください。それ以外は 0 のままで問題ありません。` : '候補は出ていません。今は 0 のままで問題ありません。'));
     if (has('setpoint[' + ax + ']')) { const sp = F('setpoint[' + ax + ']'); if (sp) chk('情報', `${axN[ax]}の実測レート`, `飛行中のセットポイント最大（P99.5）は約 ${pct(sp.map(v => Math.abs(v)), 99.5).toFixed(0)} deg/s でした。`, '設定レートと比べて「出ていない／出過ぎ」と感じるときの物差しです。感じていなければ変更不要です。'); }
   }
   if (s.cyclicMG) chk('情報', 'MasterGain（実測推定）', `サイクリック約 ${(s.cyclicMG * 100).toFixed(0)}%${s.masterGain.yaw ? `、ヨー約 ${(s.masterGain.yaw.mg * 100).toFixed(0)}%` : ''}。ヘッダーの PID はベース値で、実効ゲインはこれを掛けた値です。`, '普段は対応不要です。ゲインを触るときは「実効値＝ベース×この倍率」で考えてください。');
   if (b.yawBands) { const r = b.yawBands.deepP95 / b.yawBands.midP95; chk(r < 1.4 ? '良好' : '要確認', 'ヨーのコレクティブ耐性', `ヨー誤差 P95 は中域 ${b.yawBands.midP95.toFixed(0)} → 深いコレクティブ ${b.yawBands.deepP95.toFixed(0)} deg/s（${r.toFixed(1)} 倍）。`, r < 1.4 ? '対応不要です。' : '上の候補（ヨー precomp の単一変更テスト）を参照してください。ヨー I は上げないでください。'); }
   if (b.gov && b.gov.target === b.gov.target) { const lv = b.gov.droopPct === undefined || b.gov.droopPct < 3 ? '良好' : b.gov.droopPct < 5 ? '情報' : '要確認';
     chk(lv, 'ガバナー', `目標 ${b.gov.target.toFixed(0)} RPM に対して平均 ${b.gov.mean.toFixed(0)} RPM${b.gov.droopPct !== undefined ? `、高負荷時のドロップ ${b.gov.droopPct.toFixed(1)}%` : ''}。`,
-      lv === '良好' ? '対応不要です。' : lv === '情報' ? '様子見で大丈夫です。回転落ちを体感するようなら、まずバッテリー側から確認してください。' : 'まずバッテリーとパワー系の余力を確認してください。ガバナーゲインはその後です。'); }
+      lv === '良好' ? '対応不要です。' : lv === '情報' ? 'ドロップ 3〜5% の範囲内です。次ログで 5% を超えたら、上の候補（ガバナーのドロップ）を確認してください。回転落ちを体感するようなら、まずバッテリー側から確認してください。' : 'まずバッテリーとパワー系の余力を確認してください。ガバナーゲインはその後です。'); }
   if (b.batt) chk('情報', 'バッテリーの負荷応答', `負荷時のサグは ${b.batt.sagCell !== undefined ? b.batt.sagCell.toFixed(2) + ' V/セル' : '—'}${b.batt.current ? `、消費 ${b.batt.current.mah.toFixed(0)} mAh・最大 ${b.batt.current.maxA.toFixed(0)} A` : '（電流テレメトリなし）'}。`, b.batt.sagCell !== undefined && b.batt.sagCell > 0.15 ? 'サグが大きめです。フライトは短めに切り上げるか、元気なパックで比べると切り分けできます。' : 'フライト時間を決めるときの参考値です。今の飛ばし方なら対応不要です。');
   if (f3.axes) {
     const validAxes = f3.axes.filter(Boolean);
     const ds = validAxes.map(a => a.delayMs).filter(v => v === v);
     const hf = validAxes.length ? Math.max.apply(null, validAxes.map(a => a.hfFilt)) : NaN;
     if (ds.length) { const lv = Math.max.apply(null, ds) < 6 ? '良好' : '情報'; chk(lv, 'フィルターの群遅延', `5-20Hz で ${ds.map(v => v.toFixed(1)).join(' / ')} ms（ロール／ピッチ／ヨー）。`, lv === '良好' ? '対応不要です。' : '遅れが体感と合う場合だけ、上の候補（軽量化テスト）が出ているときに試してください。'); }
-    if (hf === hf) { const lv = hf < 1 ? '良好' : hf < 2 ? '情報' : '要確認'; chk(lv, 'フィルター後の高域ノイズ', `80-300Hz の残差は最大 ${hf.toFixed(2)} deg/s RMS。`, lv === '良好' ? '対応不要です。フィルターを強くする必要はありません。' : lv === '情報' ? '様子見で大丈夫です。サーボのジッタが気になるときだけ見直してください。' : 'まず機械側の振動源（ブレードバランス・ベアリング・取付け）を確認してください。フィルター強化はその後です。'); }
+    if (hf === hf) { const lv = hf < 1 ? '良好' : hf < 2 ? '情報' : '要確認'; chk(lv, 'フィルター後の高域ノイズ', `80-300Hz の残差は最大 ${hf.toFixed(2)} deg/s RMS。`, lv === '良好' ? '対応不要です。フィルターを強くする必要はありません。' : lv === '情報' ? '1〜2 deg/s RMS の範囲内です。次ログで 2 deg/s を超えたら見直してください。サーボのジッタが気になるときも見直し対象です。' : 'まず機械側の振動源（ブレードバランス・ベアリング・取付け）を確認してください。フィルター強化はその後です。'); }
     for (const a of f3.axes) if (a && a.peakFreq) chk('情報', `${axN[a.axis]}の振動ピーク`, `raw の最大ピークは ${a.peakFreq.toFixed(0)} Hz、フィルターで約 ${(a.peakAttDb || 0).toFixed(0)} dB 減衰。${f3.revHz === f3.revHz ? `1/rev は ${f3.revHz.toFixed(1)} Hz。` : ''}`, (a.peakAttDb || 0) >= 20 ? '十分減衰できています。対応不要です。' : '減衰が浅めです。③の表で残差を確認し、大きい場合はまず機械側を疑ってください。');
   }
   if (s.profileChanges && s.profileChanges.length) chk('情報', 'プロファイル切替', `飛行中に ${s.profileChanges.length} 回の切替がありました。区間ごとに実効値が変わる可能性があります。`, '切替の前後で動きが違うと感じたら、その違いとして見てください。基本は対応不要です。');
