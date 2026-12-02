@@ -34,7 +34,12 @@ Rotorflight の Blackbox ログ（.BBL）をブラウザにドロップするだ
 
 開発元の実機ログ（MSH Protos 380 / ALZRC R42 / Nimbus 550）で、Python による詳細解析の結果と突き合わせて検証しています。例：MasterGain 推定が実設定と一致（130% / 170%）、ロール D の候補値が詳細解析の推奨と一致。
 
+## 関連ツール
+
+- [RF Blackbox Filter View](https://github.com/gbb01446-code/rf-blackbox-filter-view) — フィルターがどの周波数をどれだけ消しているかを、実測スペクトルと理論の内訳（色分け面積グラフ）で表示するツール
+
 ## クレジットとライセンス
+
 
 - デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0）を使用しています
 - 本リポジトリは GPLv3 で公開します（同梱の `LICENSE` を参照）。パーサー部分の著作権は Rotorflight / Blackbox Explorer の開発者に帰属します
