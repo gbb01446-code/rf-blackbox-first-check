@@ -35,7 +35,10 @@
   .b-fact { background: #2e7d32; } .b-maybe { background: #b26a00; } .b-na { background: #666; }
   button { font-size: .95rem; padding: 7px 16px; border-radius: 8px; border: 1px solid #8888; background: transparent; color: inherit; cursor: pointer; }
   footer { margin-top: 48px; font-size: .8rem; opacity: .65; }
-  @media print { #drop, #controls, button { display: none; } body { max-width: none; } }
+  #before-bar { border: 1px solid #4a90d988; background: #4a90d914; border-radius: 8px; padding: 4px 14px; margin: 10px 0; }
+  .cmp-actions { margin: 12px 0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #log-picker button.sel, #bank-picker button.sel { font-weight: bold; border: 2px solid #2563eb; }
+  @media print { #drop, #controls, #before-bar, .cmp-actions, button { display: none; } body { max-width: none; } }
 </style>
 </head>
 <body>
@@ -47,8 +50,11 @@
   <p class="muted">または クリックして選択（Blackbox Explorer の CSV 書き出しも可）</p>
   <input type="file" id="file" accept=".bbl,.BBL,.csv" style="display:none">
 </div>
-<div id="controls"><span id="log-picker"></span></div>
+<div id="controls"><span id="log-picker"></span> <span id="bank-picker"></span></div>
 <p id="status"></p>
+<div id="before-bar" style="display:none"></div>
+<p class="muted">前後比較：レポートの「この結果を『前』に指定する」から基準を指定すると、次のログと比べられます（「前」は日時ではなく、あなたが決める基準です）。 <button id="btn-load-before" type="button">JSONから『前』を読み込む</button></p>
+<input type="file" id="jsonfile" accept=".json,application/json" style="display:none">
 
 <div id="report-wrap" style="display:none">
   <div id="report"></div>
@@ -57,7 +63,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 First Check v0.8</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 First Check v0.9.3</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7170,9 +7176,132 @@ function groupDelayMs(w, f0, f1) {
   return -slope / (2 * Math.PI) * 1000;
 }
 
+// ---------- flight gate + bank segmentation (v0.9.1; gate rule v0.9.2) ----------
+// Flight gate (user decision 2026-12-06): a flight counts as valid when its
+// AIRBORNE time is >= 20 s; shorter flights are ignored as analysis targets.
+// Airborne time comes from the FC's own AIRBORNE_STATE events when the log
+// carries them (TAKEOFF->LANDING summed); otherwise it is estimated with the
+// Filter View v0.2.2 suitability measure (headspeed reaches 90% of the bank
+// target; the stable span, first to last sustained reach) and held to the
+// same 20 s line. The per-bank selectable threshold (stable span >= 10 s)
+// is a separate rule and is unchanged. Banks are cut on govRequest steps
+// (govTarget as fallback); bank numbers follow ascending target order
+// (lowest target = Bank 1), which is how the R42's 2446 / 2810 / 3172 map
+// to Bank 1 / 2 / 3.
+// Airborne time from AIRBORNE_STATE events (type 52: state 1 = TAKEOFF,
+// 0 = LANDING; FLIGHT_LOG_AIRBORNE_STATES). Event data arrives as
+// { label } / { state } from bbl.js-style decoders or as the raw
+// { airborneState } from the browser decoder, so read all three shapes.
+// Returns the summed TAKEOFF->LANDING seconds, or null when the log carries
+// no usable airborne events. A TAKEOFF left open at the end of the log
+// counts up to the log's end.
+function airborneFromEvents(events, t0us, durationS) {
+  if (!events || !events.length || t0us == null) return null;
+  const evs = events.filter(e => e && e.time != null && (e.type === 52 || e.name === 'AIRBORNE_STATE'))
+    .slice().sort((x, y) => x.time - y.time);
+  let total = 0, since = null, found = false;
+  for (const e of evs) {
+    const d = e.data || {};
+    let st = null;
+    if (d.label === 'TAKEOFF') st = 1;
+    else if (d.label === 'LANDING') st = 0;
+    else if (typeof d.state === 'number') st = d.state;
+    else if (typeof d.airborneState === 'number') st = d.airborneState;
+    if (st === null) continue;
+    found = true;
+    const ts = (e.time - t0us) / 1e6;
+    if (st > 0) { if (since === null) since = ts; }
+    else if (since !== null) { total += Math.max(0, ts - since); since = null; }
+  }
+  if (!found) return null;
+  if (since !== null) total += Math.max(0, durationS - since);
+  return total;
+}
+function reachSpanS(hs, a, b, target, fs, tSec) {
+  const thr = 0.9 * target, hold = Math.max(1, Math.round(fs * 0.5)), step = Math.max(1, Math.round(fs / 40));
+  const sust = (i, dir) => { for (let k = 0; k <= hold; k += step) { const j = i + dir * k; if (j < a || j >= b) break; if (!(hs[j] >= thr * 0.97)) return false; } return true; };
+  let A = -1, B = -1;
+  for (let i = a; i < b; i++) if (isFinite(hs[i]) && hs[i] >= thr && sust(i, 1)) { A = i; break; }
+  if (A >= 0) for (let i = b - 1; i > A; i--) if (isFinite(hs[i]) && hs[i] >= thr && sust(i, -1)) { B = i; break; }
+  return (A >= 0 && B > A) ? tSec[B] - tSec[A] : 0;
+}
+function gateAndBanks(C, tSec, fs, flight, events, t0us) {
+  const hs = C['headspeed'] || null;
+  const gov = C['govRequest'] || C['govTarget'] || null;
+  if (!gov) return { gate: null, banks: [], runs: [] };
+  const n = tSec.length;
+  // runs of (near-)constant gov value; runs shorter than 0.5 s merge into the previous run
+  let runs = [];
+  { let start = 0, cur = gov[0] > 100 ? gov[0] : 0;
+    for (let i = 1; i <= n; i++) {
+      const v = i < n ? (gov[i] > 100 ? gov[i] : 0) : -1;
+      if (v === -1 || (v === 0) !== (cur === 0) || (v > 0 && cur > 0 && Math.abs(v - cur) > 40)) { runs.push({ a: start, b: i, target: cur }); start = i; cur = v > 0 ? v : 0; }
+    }
+    const merged = [];
+    for (const r of runs) {
+      const prev = merged[merged.length - 1];
+      if (prev && (tSec[r.b - 1] - tSec[r.a]) < 0.5) prev.b = r.b;
+      else if (prev && prev.target === r.target) prev.b = r.b;
+      else merged.push({ a: r.a, b: r.b, target: r.target });
+    }
+    runs = merged;
+  }
+  // modal target among flight rows (for the flight gate)
+  const cnt = new Map(); let flightRows = 0;
+  for (let i = 0; i < n; i++) if (flight[i] && gov[i] > 100) { const v = Math.round(gov[i]); cnt.set(v, (cnt.get(v) || 0) + 1); flightRows++; }
+  let modal = null, bestC = -1;
+  for (const [v, c] of cnt) if (c > bestC) { bestC = c; modal = v; }
+  let gate = null;
+  if (hs && modal !== null && flightRows > 0) {
+    let span = 0;
+    for (const r of runs) if (r.target > 0 && Math.abs(r.target - modal) <= 40) span += reachSpanS(hs, r.a, r.b, modal, fs, tSec);
+    const airEv = airborneFromEvents(events, t0us, tSec[n - 1]);
+    const airborneS = airEv !== null ? airEv : span;
+    gate = { valid: airborneS >= 20, stableSpanS: span, airborneS, airborneSource: airEv !== null ? 'events' : 'estimate', target: modal };
+  }
+  // per-bank stats. A gov value the headspeed never actually reached (spool-up
+  // transit values, the post-landing idle request, an initial 3500 at t=0) is
+  // not a bank: when headspeed exists, only targets with a real stable span
+  // count, and bank numbers are assigned after this filtering.
+  const rawTargets = [...new Set(runs.filter(r => r.target > 0).map(r => Math.round(r.target)))].sort((x, y) => x - y);
+  const statsOf = (tg) => {
+    let spanS = 0, stableSpanS = 0; const vals = [];
+    for (const r of runs) {
+      if (Math.abs(r.target - tg) > 40) continue;
+      spanS += tSec[r.b - 1] - tSec[r.a];
+      if (hs) stableSpanS += reachSpanS(hs, r.a, r.b, tg, fs, tSec);
+      for (let j = r.a; j < r.b; j++) if (flight[j] && gov[j] > 100) vals.push(gov[j]);
+    }
+    return { spanS, stableSpanS, target: vals.length ? Math.round(median(vals)) : tg };
+  };
+  const banks = [];
+  for (const tg of rawTargets) {
+    const st = statsOf(tg);
+    if (hs ? st.stableSpanS <= 0 : st.spanS <= 0) continue;
+    banks.push({ bank: banks.length + 1, target: st.target, spanS: st.spanS, stableSpanS: st.stableSpanS, selectable: hs ? st.stableSpanS >= 10 : st.spanS >= 10 });
+  }
+  return { gate, banks, runs };
+}
+function summarize(data) { // light per-log summary for the flight picker (spec A)
+  const C = data.cols; const t = C['time']; if (!t) return null;
+  const n = t.length;
+  const tSec = new Float64Array(n); for (let i = 0; i < n; i++) tSec[i] = (t[i] - t[0]) / 1e6;
+  const fs = 1e6 / ((t[n - 1] - t[0]) / (n - 1));
+  const hs = C['headspeed'] || null;
+  const flight = new Uint8Array(n);
+  if (hs && maxv(hs) > 300) { const thr = 0.5 * pct(finite(hs), 90); for (let i = 0; i < n; i++) flight[i] = hs[i] > thr ? 1 : 0; }
+  else if (C['motor[0]']) for (let i = 0; i < n; i++) flight[i] = C['motor[0]'][i] > 150 ? 1 : 0;
+  const gb = gateAndBanks(C, tSec, fs, flight, data.events, t[0]);
+  let flightS = 0, first = -1, lastF = -1;
+  for (let i = 0; i < n; i++) if (flight[i]) { if (first < 0) first = i; lastF = i; }
+  if (first >= 0) flightS = tSec[lastF] - tSec[first];
+  return { durationS: tSec[n - 1], flightS, govTarget: gb.gate ? gb.gate.target : (gb.banks.length ? gb.banks[gb.banks.length - 1].target : null), gate: gb.gate };
+}
+
 // ---------- main analysis ----------
 // data: { names:[], cols:{name:Float64Array}, header:{}, rawHeader:{}, events:[], stats:{}, gaps:int }
-function analyze(data) {
+// opts: { bank: bankNumber } — restrict the analysis to one gov bank (spec B).
+function analyze(data, opts) {
   const C = data.cols, H = data.header || {}, R = data.rawHeader || {};
   const has = (n) => !!C[n];
   const out = { settings: {}, health: {}, basic: {}, filter: {}, findings: [], unknown: [], meta: {} };
@@ -7193,11 +7322,37 @@ function analyze(data) {
   } else if (has('motor[0]')) {
     for (let i = 0; i < n; i++) flight[i] = C['motor[0]'][i] > 150 ? 1 : 0;
   }
-  const fIdx = []; for (let i = 0; i < n; i++) if (flight[i]) fIdx.push(i);
+  let fIdx = []; for (let i = 0; i < n; i++) if (flight[i]) fIdx.push(i);
   const F = (name) => has(name) ? pick(C[name], fIdx) : null;
   out.meta.flightS = fIdx.length ? (tSec[fIdx[fIdx.length - 1]] - tSec[fIdx[0]]) : 0;
-  const seg = rangeIdx(flight); // longest contiguous flight run [s,e)
-  const segIdx = []; for (let i = seg[0]; i < seg[1]; i++) segIdx.push(i);
+  let seg = rangeIdx(flight); // longest contiguous flight run [s,e)
+  let segIdx = []; for (let i = seg[0]; i < seg[1]; i++) segIdx.push(i);
+
+  // ---------- flight gate + bank selection (v0.9.1, spec A/B) ----------
+  const gb = gateAndBanks(C, tSec, fs, flight, data.events, t[0]);
+  out.meta.gate = gb.gate;
+  out.meta.banks = gb.banks;
+  let bankSel = null;
+  if (gb.banks.length) {
+    const want = opts && opts.bank;
+    if (want && gb.banks.some(bk => bk.bank === want)) bankSel = want;
+    else if (gb.banks.some(bk => bk.bank === 2)) bankSel = 2; // Bank 2 is the reference bank
+    else bankSel = gb.banks.slice().sort((x, y) => y.stableSpanS - x.stableSpanS)[0].bank;
+  }
+  out.meta.bankSel = bankSel;
+  const selBank = gb.banks.find(bk => bk.bank === bankSel) || null;
+  out.meta.bankTarget = selBank ? selBank.target : null;
+  if (bankSel !== null && gb.banks.length > 1) {
+    // restrict every downstream measurement to the selected bank's segments
+    const inBank = new Uint8Array(n);
+    for (const r of gb.runs) if (Math.abs(r.target - selBank.target) <= 40) for (let i = r.a; i < r.b; i++) inBank[i] = 1;
+    const eff = new Uint8Array(n);
+    for (let i = 0; i < n; i++) eff[i] = flight[i] && inBank[i] ? 1 : 0;
+    fIdx = []; for (let i = 0; i < n; i++) if (eff[i]) fIdx.push(i);
+    seg = rangeIdx(eff);
+    segIdx = []; for (let i = seg[0]; i < seg[1]; i++) segIdx.push(i);
+    out.meta.bankFlightS = fIdx.length ? (tSec[fIdx[fIdx.length - 1]] - tSec[fIdx[0]]) : 0;
+  }
 
   // ---------- 1. settings ----------
   const pidArr = (k) => { const v = H[k] !== undefined ? H[k] : R[k]; if (v === undefined) return null;
@@ -7499,8 +7654,11 @@ function analyze(data) {
       add(4, '可能性', `${axNames[ax]} の応答遅れが大きめ`, `セットポイントに対するジャイロの遅れは約 ${a.lagMs.toFixed(0)} ms でした。`, '③のフィルター群遅延と見比べてください。遅延の主因がフィルターなら軽量化テスト、そうでなければ F やレート側の話になります。このログだけでは変更量は決められません。');
   }
   fd.sort((x, y) => x.pri - y.pri);
-  out.findings = noFlight ? [] : fd.slice(0, 8);
-  out.topActions = fd.filter(f => f.action).slice(0, 3);
+  // Invalid flight (gate failed): no verdicts and no next steps (spec A).
+  const gateInvalid = !!(out.meta.gate && out.meta.gate.valid === false);
+  out.meta.gateInvalid = gateInvalid;
+  out.findings = (noFlight || gateInvalid) ? [] : fd.slice(0, 8);
+  out.topActions = (noFlight || gateInvalid) ? [] : fd.filter(f => f.action).slice(0, 3);
 
   // ---------- checks list: everything that was examined, including "no problem" ----------
   // (User feedback 2026-11-29: a short priority list alone makes the analysis look
@@ -7518,7 +7676,7 @@ function analyze(data) {
         lv === '良好' ? 'F は変えないでください。' : lv === '情報' ? '今は変えなくて大丈夫です。フリップの入り方に違和感があるときだけ見直してください。' : '上の候補（F を下げる単一変更テスト）を参照してください。'); }
     const pid = ax === 0 ? s.rollPID : ax === 1 ? s.pitchPID : s.yawPID;
     if (pid) chk('情報', `${axN[ax]}の D`, pid[2] > 0 ? `ベース D=${pid[2]}、飛行中の D項 RMS は ${(a.dRms || 0).toFixed(1)}。微分ノイズは ${b.noise[ax] !== null && b.noise[ax] !== undefined ? b.noise[ax].toFixed(2) + ' deg/s/ms' : '測定不能'}。` : `ベース D=0（未使用）。微分ノイズは ${b.noise[ax] !== null && b.noise[ax] !== undefined ? b.noise[ax].toFixed(2) + ' deg/s/ms' : '測定不能'} です。`,
-        pid[2] > 0 ? '今のままで大丈夫です。止まりで暴れる／サーボがざわつく症状が出たときだけ、下げ方向で見直してください。' : (dStepByAxis[ax] !== undefined ? `止まりのキレが欲しいときだけ、上の候補の数値（0 → ${dStepByAxis[ax]}）で1つだけ試してください。それ以外は 0 のままで問題ありません。` : '候補は出ていません。今は 0 のままで問題ありません。'));
+        pid[2] > 0 ? `今のままで大丈夫です。止まりで暴れる／サーボがざわつく症状が出たときだけ、${pid[2]} → ${Math.max(0, pid[2] - 5)} のように 5 ずつ下げて見直してください（この 5 は P/F と揃えた刻みの約束事で、実測から決めた値ではありません）。` : (dStepByAxis[ax] !== undefined ? `止まりのキレが欲しいときだけ、上の候補の数値（0 → ${dStepByAxis[ax]}）で1つだけ試してください。それ以外は 0 のままで問題ありません。` : '候補は出ていません。今は 0 のままで問題ありません。'));
     if (has('setpoint[' + ax + ']')) { const sp = F('setpoint[' + ax + ']'); if (sp) chk('情報', `${axN[ax]}の実測レート`, `飛行中のセットポイント最大（P99.5）は約 ${pct(sp.map(v => Math.abs(v)), 99.5).toFixed(0)} deg/s でした。`, '設定レートと比べて「出ていない／出過ぎ」と感じるときの物差しです。感じていなければ変更不要です。'); }
   }
   if (s.cyclicMG) chk('情報', 'MasterGain（実測推定）', `サイクリック約 ${(s.cyclicMG * 100).toFixed(0)}%${s.masterGain.yaw ? `、ヨー約 ${(s.masterGain.yaw.mg * 100).toFixed(0)}%` : ''}。ヘッダーの PID はベース値で、実効ゲインはこれを掛けた値です。`, '普段は対応不要です。ゲインを触るときは「実効値＝ベース×この倍率」で考えてください。');
@@ -7536,7 +7694,7 @@ function analyze(data) {
     for (const a of f3.axes) if (a && a.peakFreq) chk('情報', `${axN[a.axis]}の振動ピーク`, `raw の最大ピークは ${a.peakFreq.toFixed(0)} Hz、フィルターで約 ${(a.peakAttDb || 0).toFixed(0)} dB 減衰。${f3.revHz === f3.revHz ? `1/rev は ${f3.revHz.toFixed(1)} Hz。` : ''}`, (a.peakAttDb || 0) >= 20 ? '十分減衰できています。対応不要です。' : '減衰が浅めです。③の表で残差を確認し、大きい場合はまず機械側を疑ってください。');
   }
   if (s.profileChanges && s.profileChanges.length) chk('情報', 'プロファイル切替', `飛行中に ${s.profileChanges.length} 回の切替がありました。区間ごとに実効値が変わる可能性があります。`, '切替の前後で動きが違うと感じたら、その違いとして見てください。基本は対応不要です。');
-  out.checks = noFlight ? [] : ck;
+  out.checks = (noFlight || gateInvalid) ? [] : ck;
 
   out.unknown = [
     'フライトの狙い・気になった症状はログに含まれないため、このレポートは「ログから言えること」だけを扱っています。体感の評価はできません。',
@@ -7544,11 +7702,234 @@ function analyze(data) {
     'ヘッダーの設定値はログ開始時に有効だったプロファイルの申告です。飛行中にプロファイルを切り替えた場合、各区間の実効値はヘッダーと異なることがあります。',
   ];
   if (b.batt && !b.batt.current) out.unknown.push('この機体は電流テレメトリが無い（または 0）ため、消費 mAh と電流側の評価はできません。電圧側のみで見ています。');
+
+  // ---------- comparison summary (v0.9): compact numeric snapshot for before/after diff + JSON ----------
+  const num = (v) => (v === undefined || v === null || v !== v) ? null : v;
+  const sp995 = [];
+  for (let ax = 0; ax < 3; ax++) { const sp = F('setpoint[' + ax + ']'); sp995.push(sp ? num(pct(sp.map(v => Math.abs(v)), 99.5)) : null); }
+  out.metrics = {
+    spP995: sp995,
+    axes: b.axes.map((a, i) => a ? { slope: num(a.slope), lagMs: num(a.lagMs), errRms: num(a.errRms), againstPct: a.fTest ? num(a.fTest.againstPct) : null, dRms: num(a.dRms), noise: num(b.noise[i]) } : null),
+    yawBands: b.yawBands ? { deepP95: num(b.yawBands.deepP95), midP95: num(b.yawBands.midP95), deepIMean: num(b.yawBands.deepIMean) } : null,
+    gov: b.gov ? { target: num(b.gov.target), droopPct: num(b.gov.droopPct) } : null,
+    // Selected bank for this snapshot (spec B). The bank NUMBER is only
+    // meaningful when the log actually contains more than one bank.
+    bank: selBank ? { bank: gb.banks.length > 1 ? bankSel : null, target: num(selBank.target) } : null,
+    batt: b.batt ? { sagCell: num(b.batt.sagCell), minCell: num(b.batt.minCell) } : null,
+    filter: f3.axes ? { revHz: num(f3.revHz), axes: f3.axes.map(a => a ? { delayMs: num(a.delayMs), hfFilt: num(a.hfFilt), peakAttDb: num(a.peakAttDb), att1revDb: num(a.att1revDb), resid1rev: num(a.resid1rev) } : null) } : null,
+  };
   return out;
 }
 
-global.RFA = { analyze, stats: { mean, rms, pct, minv, maxv, median } };
+global.RFA = { analyze, summarize, stats: { mean, rms, pct, minv, maxv, median } };
 if (typeof module !== 'undefined' && module.exports) module.exports = global.RFA;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+/* ===== compare ===== */
+/* Before/after comparison (v0.9).
+ * The pilot designates the "before" — it is a role (the reference for this
+ * change), not a timestamp. The tool does not choose it; the tool verifies:
+ * same aircraft, what setting changed, whether the pair is comparable, and
+ * per-metric verdicts (良くなった / 変わらない / 悪くなった) with the
+ * success / retreat conditions for a single identified change.
+ * Input snapshots: { meta, settings, metrics } (JSON-safe). */
+(function (global) {
+'use strict';
+const AX = ['ロール', 'ピッチ', 'ヨー'];
+const ok = (v) => v !== null && v !== undefined && v === v;
+
+function eqArr(a, b) {
+  if (!a || !b) return a === b;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function settingsDiff(bs, as) {
+  const ch = [];
+  const cmpArr = (key, labels) => {
+    const x = bs[key], y = as[key];
+    if (eqArr(x, y)) return;
+    if (x && y) { for (let i = 0; i < Math.max(x.length, y.length); i++) if (x[i] !== y[i]) ch.push({ key: key + '[' + i + ']', label: labels[i] || key, before: x[i], after: y[i] }); }
+    else ch.push({ key, label: labels[0] || key, before: x, after: y });
+  };
+  cmpArr('rollPID', ['ロール P', 'ロール I', 'ロール D', 'ロール F', 'ロール B']);
+  cmpArr('pitchPID', ['ピッチ P', 'ピッチ I', 'ピッチ D', 'ピッチ F', 'ピッチ B']);
+  cmpArr('yawPID', ['ヨー P', 'ヨー I', 'ヨー D', 'ヨー F', 'ヨー B']);
+  cmpArr('rcRates', ['Rates ロール', 'Rates ピッチ', 'Rates ヨー']);
+  cmpArr('rcExpo', ['Expo ロール', 'Expo ピッチ', 'Expo ヨー']);
+  cmpArr('yawPrecomp', ['ヨー precomp[0]', 'ヨー precomp（コレクティブ）', 'ヨー precomp[2]']);
+  cmpArr('yawStopGain', ['ヨー stop gain（+側）', 'ヨー stop gain（−側）']);
+  cmpArr('govPID', ['ガバナー P', 'ガバナー I', 'ガバナー D', 'ガバナー F', 'ガバナー 予備']);
+  const cmpF = (key, label) => {
+    const x = bs.filters ? bs.filters[key] : null, y = as.filters ? as.filters[key] : null;
+    if ((x === undefined ? null : x) !== (y === undefined ? null : y)) ch.push({ key: 'filters.' + key, label, before: x, after: y });
+  };
+  cmpF('gyroLpf', 'gyro LPF'); cmpF('gyroLpf2', 'gyro LPF2');
+  cmpF('dynNotchCount', '動的ノッチ数'); cmpF('dynNotchQ', '動的ノッチ Q'); cmpF('dynNotchMaxHz', '動的ノッチ最大 Hz');
+  cmpF('rpmPreset', 'RPMフィルタ preset');
+  const mg = [];
+  if (ok(bs.cyclicMG) && ok(as.cyclicMG) && Math.abs(as.cyclicMG - bs.cyclicMG) > 0.04)
+    mg.push({ key: 'cyclicMG', label: 'MasterGain サイクリック（実測推定）', before: Math.round(bs.cyclicMG * 100) + '%', after: Math.round(as.cyclicMG * 100) + '%' });
+  const by = bs.masterGain && bs.masterGain.yaw, ay = as.masterGain && as.masterGain.yaw;
+  if (by && ay && Math.abs(ay.mg - by.mg) > 0.04)
+    mg.push({ key: 'yawMG', label: 'MasterGain ヨー（実測推定）', before: Math.round(by.mg * 100) + '%', after: Math.round(ay.mg * 100) + '%' });
+  return { changes: ch, mgChanges: mg };
+}
+
+function vLower(b, a, tolAbs, tolRel) {
+  if (!ok(b) || !ok(a)) return null;
+  const tol = Math.max(tolAbs || 0, Math.abs(b) * (tolRel || 0));
+  return a - b < -tol ? '良くなった' : a - b > tol ? '悪くなった' : '変わらない';
+}
+function vHigher(b, a, tolAbs, tolRel) {
+  if (!ok(b) || !ok(a)) return null;
+  const tol = Math.max(tolAbs || 0, Math.abs(b) * (tolRel || 0));
+  return a - b > tol ? '良くなった' : a - b < -tol ? '悪くなった' : '変わらない';
+}
+function vCloser(target, b, a, tol) {
+  if (!ok(b) || !ok(a)) return null;
+  const d = Math.abs(a - target) - Math.abs(b - target);
+  return d < -tol ? '良くなった' : d > tol ? '悪くなった' : '変わらない';
+}
+
+function buildRows(bm, am) {
+  const pid = [], fil = [], gov = [], bat = [], use = [];
+  for (let ax = 0; ax < 3; ax++) {
+    const x = bm.axes && bm.axes[ax], y = am.axes && am.axes[ax];
+    if (x || y) {
+      pid.push({ label: AX[ax] + ' 追従傾き', before: x && x.slope, after: y && y.slope, unit: '', verdict: vCloser(1.0, x && x.slope, y && y.slope, 0.03), tags: ['pid', 'slope', 'ax' + ax] });
+      pid.push({ label: AX[ax] + ' 応答遅れ', before: x && x.lagMs, after: y && y.lagMs, unit: ' ms', verdict: vLower(x && x.lagMs, y && y.lagMs, 3, 0), tags: ['pid', 'lag', 'ax' + ax] });
+      pid.push({ label: AX[ax] + ' 誤差 RMS', before: x && x.errRms, after: y && y.errRms, unit: ' deg/s', verdict: vLower(x && x.errRms, y && y.errRms, 0, 0.10), tags: ['pid', 'err', 'ax' + ax] });
+      pid.push({ label: AX[ax] + ' F逆行 %（I が逆らう割合）', before: x && x.againstPct, after: y && y.againstPct, unit: '%', verdict: vLower(x && x.againstPct, y && y.againstPct, 5, 0), tags: ['pid', 'f', 'ax' + ax] });
+      pid.push({ label: AX[ax] + ' D項 RMS', before: x && x.dRms, after: y && y.dRms, unit: '', verdict: null, tags: ['pid', 'd', 'ax' + ax] });
+    }
+    use.push({ label: AX[ax] + ' 実測レート最大（P99.5）', before: bm.spP995 && bm.spP995[ax], after: am.spP995 && am.spP995[ax], unit: ' deg/s', verdict: null, tags: ['usage', 'ax' + ax] });
+    const fx = bm.filter && bm.filter.axes && bm.filter.axes[ax], fy = am.filter && am.filter.axes && am.filter.axes[ax];
+    if (fx || fy) {
+      fil.push({ label: AX[ax] + ' 群遅延', before: fx && fx.delayMs, after: fy && fy.delayMs, unit: ' ms', verdict: vLower(fx && fx.delayMs, fy && fy.delayMs, 1, 0), tags: ['filter', 'delay', 'ax' + ax] });
+      fil.push({ label: AX[ax] + ' 高域ノイズ（filtered）', before: fx && fx.hfFilt, after: fy && fy.hfFilt, unit: ' deg/s', verdict: vLower(fx && fx.hfFilt, fy && fy.hfFilt, 0.1, 0.20), tags: ['filter', 'hf', 'ax' + ax] });
+      fil.push({ label: AX[ax] + ' 最大ピーク減衰', before: fx && fx.peakAttDb, after: fy && fy.peakAttDb, unit: ' dB', verdict: vHigher(fx && fx.peakAttDb, fy && fy.peakAttDb, 3, 0), tags: ['filter', 'peak', 'ax' + ax] });
+      fil.push({ label: AX[ax] + ' 1/rev 残差', before: fx && fx.resid1rev, after: fy && fy.resid1rev, unit: ' deg/s', verdict: vLower(fx && fx.resid1rev, fy && fy.resid1rev, 0.05, 0.20), tags: ['filter', 'resid', 'ax' + ax] });
+    }
+  }
+  if (bm.yawBands || am.yawBands) {
+    pid.push({ label: 'ヨー誤差 P95（深いコレクティブ）', before: bm.yawBands && bm.yawBands.deepP95, after: am.yawBands && am.yawBands.deepP95, unit: ' deg/s', verdict: vLower(bm.yawBands && bm.yawBands.deepP95, am.yawBands && am.yawBands.deepP95, 0, 0.10), tags: ['pid', 'yawband'] });
+    pid.push({ label: 'ヨー I の平均（深域・絶対値）', before: bm.yawBands && Math.abs(bm.yawBands.deepIMean), after: am.yawBands && Math.abs(am.yawBands.deepIMean), unit: '', verdict: vLower(bm.yawBands && Math.abs(bm.yawBands.deepIMean), am.yawBands && Math.abs(am.yawBands.deepIMean), 0, 0.15), tags: ['pid', 'yawband'] });
+  }
+  if (bm.gov || am.gov) gov.push({ label: 'ガバナー ドロップ', before: bm.gov && bm.gov.droopPct, after: am.gov && am.gov.droopPct, unit: '%', verdict: vLower(bm.gov && bm.gov.droopPct, am.gov && am.gov.droopPct, 1, 0), tags: ['gov'] });
+  if (bm.batt || am.batt) {
+    bat.push({ label: 'バッテリー サグ', before: bm.batt && bm.batt.sagCell, after: am.batt && am.batt.sagCell, unit: ' V/セル', verdict: vLower(bm.batt && bm.batt.sagCell, am.batt && am.batt.sagCell, 0.02, 0), tags: ['batt'] });
+    bat.push({ label: 'バッテリー 最低電圧', before: bm.batt && bm.batt.minCell, after: am.batt && am.batt.minCell, unit: ' V/セル', verdict: vHigher(bm.batt && bm.batt.minCell, am.batt && am.batt.minCell, 0.03, 0), tags: ['batt'] });
+  }
+  return [
+    { id: 'pid', title: 'PID・追従', rows: pid },
+    { id: 'filter', title: 'フィルター', rows: fil },
+    { id: 'gov', title: 'ガバナー', rows: gov },
+    { id: 'batt', title: 'バッテリー', rows: bat },
+    { id: 'usage', title: '飛ばし方の物差し（判定には使わない）', rows: use },
+  ].filter(g => g.rows.length);
+}
+
+const FOCUS_DEFS = [
+  { test: k => k.indexOf('filters.') === 0, tags: ['delay', 'hf', 'resid'],
+    success: '成功条件：群遅延が減り、高域ノイズと 1/rev 残差が大きく悪化していないこと。',
+    retreat: '撤退条件：高域ノイズか 1/rev 残差が「悪くなった」ら、フィルターを戻すサインです。' },
+  { test: k => /PID\[2\]$/.test(k), tags: ['err', 'hf'],
+    success: '成功条件：その軸の誤差 RMS が悪化せず、D項が実際に立ち上がっていること（単体レポートの D項 RMS で確認）。',
+    retreat: '撤退条件：高域ノイズが「悪くなった」ら、D の上げ幅が過ぎます。' },
+  { test: k => /PID\[3\]$/.test(k), tags: ['f', 'slope'],
+    success: '成功条件：F逆行 % が 50% 方向へ下がり（F過多の解消）、追従傾きが悪化していないこと。',
+    retreat: '撤退条件：追従傾きが「悪くなった」ら、F を下げ過ぎです。' },
+  { test: k => /PID\[0\]$/.test(k), tags: ['slope', 'err'],
+    success: '成功条件：追従傾きが 1.00 に近づき、誤差 RMS が悪化していないこと。',
+    retreat: '撤退条件：誤差 RMS が「悪くなった」ら、P の上げ幅が過ぎます。' },
+  { test: k => k === 'yawPrecomp[1]', tags: ['yawband'],
+    success: '成功条件：深いコレクティブでのヨー誤差 P95 と I の張りが減ること。',
+    retreat: '撤退条件：両方とも変わらない／悪化なら、precomp では届いていないサインです。' },
+  { test: k => k.indexOf('rcRates') === 0, tags: ['usage'],
+    success: '成功条件：実測レート最大が設定変更の方向に動いていること（実際にそのレートまで使った場合のみ判定できます）。',
+    retreat: '撤退条件：実測レートが届いていなければ、スティックをそこまで使っていないだけなので判定できません。' },
+  { test: k => k.indexOf('govPID') === 0, tags: ['gov'],
+    success: '成功条件：ガバナーのドロップが減ること。',
+    retreat: '撤退条件：ドロップが悪化したら、まずバッテリーとパワー系の余力を疑ってください。' },
+];
+
+function compare(before, after) {
+  const bm = before.meta || {}, am = after.meta || {};
+  const out = { warnings: [] };
+  // identity: craft + board, when both sides record them
+  const idFields = [['craft', '機体名'], ['board', 'ボード']];
+  for (const [f, label] of idFields) {
+    if (bm[f] && am[f] && bm[f] !== am[f]) { out.refused = true; out.reason = label + 'が違います（『前』： ' + bm[f] + ' ／ 今回： ' + am[f] + '）。別の機体のログ同士は比べられません。'; return out; }
+    if (!bm[f] || !am[f]) out.warnings.push(label + 'が記録されていない側があるため、同一機体かどうか完全には確認できていません。');
+  }
+  const diff = settingsDiff(before.settings || {}, after.settings || {});
+  out.changes = diff.changes; out.mgChanges = diff.mgChanges;
+  out.mode = diff.changes.length === 0 ? '再現性チェック（設定変更なし）' : diff.changes.length === 1 ? '単一変更の答え合わせ' : '複数変更（切り分け注意）';
+  if (diff.changes.length > 1) out.warnings.push('設定が ' + diff.changes.length + ' 箇所変わっています。単一変更ではないため、どの変更が効いたかは切り分けられません。');
+  const pcB = (before.settings && before.settings.profileChanges) || [], pcA = (after.settings && after.settings.profileChanges) || [];
+  if (pcB.length || pcA.length) out.warnings.push('飛行中のプロファイル切替があるログが含まれています（『前』' + pcB.length + '回／今回 ' + pcA.length + '回）。ヘッダー差分は開始時プロファイルのもので、区間によっては実効値が異なる可能性があります。');
+  // comparability gates
+  const bmet = before.metrics || {}, amet = after.metrics || {};
+  const fsB = bm.flightS, fsA = am.flightS;
+  if (ok(fsB) && ok(fsA) && fsB > 0 && fsA > 0) { const r = fsA / fsB; if (r < 0.4 || r > 2.5) out.warnings.push('飛行時間が大きく違います（『前』' + Math.round(fsB) + ' 秒／今回 ' + Math.round(fsA) + ' 秒）。飛ばし方が違う可能性があり、判定は参考値です。'); }
+  let pidGate = true, filterGate = true;
+  if (bmet.spP995 && amet.spP995) {
+    let worst = 1;
+    for (let ax = 0; ax < 3; ax++) { const x = bmet.spP995[ax], y = amet.spP995[ax]; if (ok(x) && ok(y) && x > 30) worst = Math.max(worst, Math.max(y / x, x / y)); }
+    if (worst > 2.5) pidGate = false;
+  }
+  // Bank gate (v0.9.1, spec B): different selected banks -> filter rows are
+  // not comparable (notch positions move with the bank). Snapshots from older
+  // versions have no bank record and simply skip this gate.
+  const bkB = bmet.bank, bkA = amet.bank;
+  let filterGateReason = null;
+  if (bkB && bkA && ok(bkB.bank) && ok(bkA.bank) && bkB.bank !== bkA.bank) { filterGate = false; filterGateReason = 'bank'; }
+  const tgB = bmet.gov && bmet.gov.target, tgA = amet.gov && amet.gov.target;
+  if (filterGate && ok(tgB) && ok(tgA) && tgB > 0 && Math.abs(tgA - tgB) / tgB > 0.03) filterGate = false;
+  else {
+    const rB = bmet.filter && bmet.filter.revHz, rA = amet.filter && amet.filter.revHz;
+    if (ok(rB) && ok(rA) && rB > 0 && Math.abs(rA - rB) / rB > 0.03) filterGate = false;
+  }
+  out.groups = buildRows(bmet, amet);
+  for (const g of out.groups) {
+    if (g.id === 'pid') g.judgeable = pidGate;
+    if (g.id === 'filter') g.judgeable = filterGate;
+    if (g.id === 'pid' && !pidGate) { g.gateNote = 'スティック使用量（実測レート）が大きく違うため、このグループは判定できません。同じような飛ばし方のログで比べ直してください。'; for (const r of g.rows) if (r.verdict) r.verdict = '判定できない'; }
+    if (g.id === 'filter' && !filterGate) { g.gateNote = filterGateReason === 'bank'
+      ? 'バンクが違います（『前』Bank ' + bkB.bank + '／今回 Bank ' + bkA.bank + '）。ノッチ位置がずれるため、フィルター項目は判定できません。同じバンクのログで比べ直してください。'
+      : 'ヘッドスピード（バンク）が違うため、ノッチ位置がずれてフィルター項目は判定できません。同じバンクのログで比べ直してください。'; for (const r of g.rows) if (r.verdict) r.verdict = '判定できない'; }
+  }
+  // Focus cards: one per changed point (v0.9.1, spec C). A single change is
+  // just the special case of one card. Each card looks at that change alone;
+  // when several things changed, the effects cannot be separated (the UI
+  // states this on every card).
+  out.focuses = [];
+  for (const c of diff.changes) {
+    const def = FOCUS_DEFS.find(d => d.test(c.key));
+    if (def) {
+      const all = []; for (const g of out.groups) for (const r of g.rows) all.push(r);
+      let rows = all.filter(r => r.tags.some(t => def.tags.includes(t)));
+      if (c.key === 'rollPID[2]') rows = rows.filter(r => r.tags.includes('ax0'));
+      if (c.key === 'pitchPID[2]') rows = rows.filter(r => r.tags.includes('ax1'));
+      const judged = rows.filter(r => r.verdict && r.verdict !== '判定できない');
+      const better = judged.filter(r => r.verdict === '良くなった').length;
+      const worse = judged.filter(r => r.verdict === '悪くなった').length;
+      out.focuses.push({ change: c, rows, success: def.success, retreat: def.retreat,
+        summary: !judged.length ? '関係する項目に判定できる差がありませんでした。' : worse > 0 && better === 0 ? '撤退条件に触れています。下の項目を確認してください。' : better > 0 && worse === 0 ? '成功条件を満たしています。' : better > 0 && worse > 0 ? '良くなった項目と悪くなった項目が混在しています。下の項目で判断してください。' : '関係する項目は誤差範囲（変わらない）でした。' });
+    } else {
+      out.focuses.push({ change: c, rows: [], success: '', retreat: '', summary: 'この変更に対応する物差しは自動対応していません。下の全項目の差分から判断してください。' });
+    }
+  }
+  if (out.focuses.length === 1) out.focus = out.focuses[0];
+  return out;
+}
+
+global.RFCompare = { compare, settingsDiff };
+if (typeof module !== 'undefined' && module.exports) module.exports = global.RFCompare;
 })(typeof window !== 'undefined' ? window : globalThis);
 
 </script>
@@ -7562,6 +7943,50 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&
 const f1 = (v, d) => (v === null || v === undefined || v !== v) ? '—' : (+v).toFixed(d === undefined ? 1 : d);
 const f0 = (v) => f1(v, 0);
 let bblCtx = null, currentFileName = '';
+let lastResult = null, lastArgs = null, lastResultIsBefore = false, beforeData = null;
+let curData = null, curLogNote = '', logSummaries = [];
+
+function snapshotOf(r, srcLabel) {
+  return JSON.parse(JSON.stringify({ meta: r.meta, settings: r.settings, metrics: r.metrics, source: srcLabel }));
+}
+function beforeSummary(b) {
+  const m = b.meta || {};
+  return (m.craft || '機体名なし') + ' ／ ' + String(m.logStart || '').replace('T', ' ').slice(0, 19) + ' のログ（' + (b.source || '') + '）';
+}
+function updateBeforeBar() {
+  const bar = $el('before-bar');
+  if (!beforeData) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
+  bar.style.display = 'block';
+  bar.innerHTML = `<p><strong>『前』に指定中：</strong>${esc(beforeSummary(beforeData))} — 次に落としたログと比べます。
+    <button id="btn-clear-before" type="button">指定を解除</button></p>`;
+  $el('btn-clear-before').addEventListener('click', () => { beforeData = null; lastResultIsBefore = false; updateBeforeBar(); $el('status').textContent = '『前』の指定を解除しました。'; });
+}
+function renderCompare(b, a) {
+  const c = RFCompare.compare(b, a);
+  let html = `<section><h3>前後比較（『前』＝ ${esc(beforeSummary(b))}）</h3>`;
+  if (c.refused) return html + `<div class="finding"><div class="f-head"><strong>比較できません</strong></div><p>${esc(c.reason)}</p></div></section>`;
+  html += `<p class="muted">判定モード： ${esc(c.mode)}。「前」は日時ではなく、あなたが指定した基準（役割）です。</p>`;
+  if (c.changes.length) html += `<h4>設定の差分（ヘッダー申告）</h4>` + table([['項目', '『前』', '今回']].concat(c.changes.map(x => [esc(x.label), esc(x.before), esc(x.after)])));
+  else html += `<p>設定の差分は検出されませんでした（再現性チェックとして読みます）。</p>`;
+  if (c.mgChanges && c.mgChanges.length) html += `<p class="muted">実測推定の変化： ${c.mgChanges.map(x => esc(x.label) + ' ' + esc(x.before) + ' → ' + esc(x.after)).join('、')}</p>`;
+  for (const w of c.warnings) html += `<div class="verdict v-warn"><strong>注意</strong> — ${esc(w)}</div>`;
+  const focuses = c.focuses || (c.focus ? [c.focus] : []);
+  for (const fc of focuses) {
+    html += `<div class="finding"><div class="f-head"><strong>変更の答え合わせ： ${esc(fc.change.label)} ${esc(fc.change.before)} → ${esc(fc.change.after)}</strong></div>` +
+      `<p class="muted">このカードは、この変更だけを見たものです。他の変更の影響は分離できません。</p><p>${esc(fc.summary)}</p>`;
+    if (fc.success) html += `<p class="muted">${esc(fc.success)}<br>${esc(fc.retreat)}</p>`;
+    html += `</div>`;
+  }
+  const vBadge = (v) => v === null ? '—' : `<span class="badge b-${v === '良くなった' ? 'fact' : v === '悪くなった' ? 'maybe' : 'na'}">${v}</span>`;
+  for (const g of c.groups) {
+    html += `<h4>${esc(g.title)}${g.judgeable === true ? '（判定可能）' : ''}</h4>`;
+    if (g.gateNote) html += `<div class="verdict v-warn"><strong>判定できない</strong> — ${esc(g.gateNote)}</div>`;
+    html += table([['項目', '『前』', '今回', '判定']].concat(g.rows.map(r => [esc(r.label), okNum(r.before) ? f1(r.before, 2) + esc(r.unit) : '—', okNum(r.after) ? f1(r.after, 2) + esc(r.unit) : '—', vBadge(r.verdict)])));
+  }
+  html += `<p class="muted">判定の幅は各項目の測定誤差に合わせてあります。「変わらない」は「差が誤差範囲」という意味です。</p></section>`;
+  return html;
+}
+function okNum(v) { return v !== null && v !== undefined && v === v; }
 
 function parseCsvText(text) {
   const lines = text.split('\n');
@@ -7595,21 +8020,35 @@ function table(rows) {
 }
 
 function render(r, fileName, logNote) {
+  lastResult = r; lastArgs = [fileName, logNote]; lastResultIsBefore = false;
   const m = r.meta, s = r.settings, b = r.basic, f3 = r.filter, h = r.health;
   const axN = ['ロール', 'ピッチ', 'ヨー'];
   let html = '';
   html += `<div class="rep-head"><h2>${esc(m.craft || fileName)}</h2>
     <p class="muted">${esc(m.firmware || '')} ／ ${esc(m.board || '')} ／ ${esc((m.logStart || '').replace('T', ' ').slice(0, 19))}</p>
-    <p class="muted">ログ ${f1(m.durationS, 0)} 秒（飛行 ${f1(m.flightS, 0)} 秒）・ ${f0(m.rows)} 行 ・ ${f0(m.rateHz)} Hz${logNote ? ' ・ ' + esc(logNote) : ''}</p></div>`;
+    <p class="muted">ログ ${f1(m.durationS, 0)} 秒（飛行 ${f1(m.flightS, 0)} 秒）・ ${f0(m.rows)} 行 ・ ${f0(m.rateHz)} Hz${logNote ? ' ・ ' + esc(logNote) : ''}</p>` +
+    (m.bankTarget ? `<p class="muted">${m.banks && m.banks.length > 1 ? `解析バンク: Bank ${esc(m.bankSel)} ／ ` : ''}gov 目標 ${f0(m.bankTarget)} RPM${m.banks && m.banks.length > 1 ? '（このバンクの区間だけで測っています）' : ''}</p>` : '') + `</div>`;
+  const invalidFlight = !!m.gateInvalid && !m.noFlight;
   if (m.noFlight) html += `<div class="finding"><div class="f-head"><strong>飛行区間が検出できませんでした</strong></div><p>ヘッドスピード／モーター出力から飛行と判断できる区間がありません（ベンチログや短いログの可能性があります）。設定状況だけを表示し、解析値や候補は出しません。</p></div>`;
+  if (invalidFlight) html += `<div class="verdict v-warn"><strong>このフライトは有効な飛行として判定できませんでした</strong> — ${m.gate && m.gate.airborneSource === 'events' ? '離陸から着陸までの空中時間' : '空中時間（ヘッドスピードからの推定）'}が ${f1(m.gate && m.gate.airborneS, 1)} 秒しかありません（有効なフライトには空中時間20秒以上が必要）。短いフライトは解析の対象にしません。設定状況と実測の表は参考として表示しますが、所見の断定と次の一手は出しません。</div>`;
 
-  html += `<section><h3>まず見るべきこと（優先順）</h3>
-  <div class="guide"><strong>このレポートの使い方（3ステップ）</strong>
+  if (!m.noFlight && !invalidFlight) {
+    html += `<div class="cmp-actions"><button id="btn-designate" type="button">この結果を『前』に指定する</button>
+      <button id="btn-save-before" type="button">この結果を『前』として JSON 保存</button>
+      <span class="muted">変更前後の比較は、「前」を指定してから次のログを落とします。JSON で持ち運べば後日でも比べられます。</span></div>`;
+    if (beforeData) html += renderCompare(beforeData, snapshotOf(r, ''));
+  }
+
+  html += `<section><h3>まず見るべきこと（優先順）</h3>`;
+  if (invalidFlight) html += `<p>このフライトでは所見と次の一手は出しません（上の警告の通り）。別のフライトを選んでください。</p>`;
+  else {
+  html += `<div class="guide"><strong>このレポートの使い方（3ステップ）</strong>
   <ol><li>下の候補のうち、<strong>一番上の1つだけ</strong>を試す（全部いっぺんに変えない）</li>
   <li>「チェックした項目」は、各項目の「どうするか」が答えです。<strong>良好＝触らない</strong>が正解</li>
   <li>同じ飛ばし方でもう1本ログを取ると、変更の効果が比べられます</li></ol></div>`;
   if (r.findings.length) html += r.findings.map(findingCard).join('');
   else html += `<p>変更候補はありませんでした。下のチェック項目の通り、いまの状態で問題は見つかっていません。</p>`;
+  }
   html += `<p class="muted">このログの実測から量を決められないものは、方向と判定条件だけを示しています。</p>`;
   if (r.checks && r.checks.length) {
     const lvBadge = (lv) => `<span class="badge b-${lv === '良好' ? 'fact' : lv === '要確認' ? 'maybe' : 'na'}">${lv}</span>`;
@@ -7690,55 +8129,123 @@ function render(r, fileName, logNote) {
   if (h.corrupt === null || h.corrupt === undefined) logV = verdict('na', 'ログの完全性', 'CSV 書き出しでは破損の有無を判定できません。');
   else if (h.corrupt > 0 || h.gaps > 0) logV = verdict('warn', 'ログの完全性', 'ログに欠けている部分があります。このレポートの数値も一部その影響を受ける可能性があります。');
   else logV = verdict('ok', 'ログの完全性', 'ログは欠けなく記録されています。');
-  html += `<section><h3>④ 安全チェック</h3>` + linkV + battV + mechV + tempV + logV;
+  html += `<section><h3>④ 安全チェック</h3>`;
+  if (invalidFlight) html += `<p>このフライトでは安全チェックの判定も出しません（有効な飛行として判定できないため）。</p>`;
+  else html += linkV + battV + mechV + tempV + logV;
   const svRows = h.servos.length ? h.servos.map(sv => [`サーボ${sv.i}`, `最長張り付き ${f0(sv.longestMs)} ms`, `端点滞在 ${f1(sv.satPct)}%`]) : [['サーボ', '記録なし', '']];
-  html += `<details><summary class="muted">詳しい数値（分かる人向け）</summary>` + table([
+  if (!invalidFlight) html += `<details><summary class="muted">詳しい数値（分かる人向け）</summary>` + table([
     ['ログ破損フレーム', h.corrupt === null ? '不明（CSV）' : f0(h.corrupt) + ' 件', 'ギャップ', h.gaps === null ? '不明（CSV）' : f0(h.gaps) + ' 件'],
     ['フェイルセーフ', h.failsafeRows === undefined ? '—' : f0(h.failsafeRows) + ' 行', '受信喪失', h.rxLostRows === undefined ? '—' : f0(h.rxLostRows) + ' 行'],
     ['RSSI 最低（飛行中）', h.rssiMin === undefined ? '—' : f0(h.rssiMin), 'BEC 最低電圧', h.vbecMin === undefined ? '—' : f1(h.vbecMin, 2) + ' V'],
     ['MCU 最高温度', h.tmcuMax === undefined ? '—' : f0(h.tmcuMax) + ' ℃', 'ESC 最高温度', h.tescMax === undefined ? '—' : f0(h.tescMax) + ' ℃'],
-    ['モーター端点滞在', h.motorLimitPct === undefined ? '—' : f1(h.motorLimitPct) + '%', '', '']].concat(svRows)) + `</details></section>`;
+    ['モーター端点滞在', h.motorLimitPct === undefined ? '—' : f1(h.motorLimitPct) + '%', '', '']].concat(svRows)) + `</details>`;
+  html += `</section>`;
 
   html += `<section><h3>このログだけでは判断できないこと</h3><ul>${r.unknown.map(u => `<li>${esc(u)}</li>`).join('')}</ul></section>`;
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = 'block';
+  const bd = $el('btn-designate'), bs = $el('btn-save-before');
+  if (bd) bd.addEventListener('click', () => {
+    beforeData = snapshotOf(lastResult, 'このページで指定');
+    lastResultIsBefore = true;
+    updateBeforeBar();
+    $el('status').textContent = '『前』に指定しました。変更後のログを落とすと、ここで比べます。';
+  });
+  if (bs) bs.addEventListener('click', () => {
+    const snap = snapshotOf(lastResult, 'JSONから読み込み');
+    const payload = { app: 'RF Blackbox First Check', kind: 'before', version: 1, savedAt: new Date().toISOString(), meta: snap.meta, settings: snap.settings, metrics: snap.metrics };
+    const blob = new Blob([JSON.stringify(payload, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    const dstr = String((snap.meta && snap.meta.logStart) || '').slice(0, 10) || 'log';
+    a.href = URL.createObjectURL(blob);
+    a.download = 'firstcheck-before_' + dstr + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    $el('status').textContent = '『前』の JSON を保存しました。後日「JSONから『前』を読み込む」で指定できます。';
+  });
+  renderBankPicker(r);
+}
+
+// Bank picker (spec B): only shown when the flight actually contains more
+// than one bank. Banks whose stable span is under 10 s stay visible but
+// disabled, labelled 判定材料なし.
+function renderBankPicker(r) {
+  const bp = $el('bank-picker');
+  if (!bp) return;
+  const banks = (r && r.meta && r.meta.banks) || [];
+  if (banks.length <= 1 || !curData) { bp.innerHTML = ''; return; }
+  bp.innerHTML = '<span>バンクを選択: </span>' + banks.map(bk =>
+    `<button data-bank="${bk.bank}"${bk.bank === r.meta.bankSel ? ' class="sel"' : ''}${bk.selectable ? '' : ' disabled'}>Bank ${bk.bank}： gov ${f0(bk.target)} RPM ・ 安定 ${f1(bk.stableSpanS, 0)} 秒${bk.selectable ? '' : ' ・ 判定材料なし'}</button>`).join(' ');
+  bp.querySelectorAll('button[data-bank]').forEach(b => b.addEventListener('click', () => {
+    const bank = +b.dataset.bank;
+    $el('status').textContent = 'バンクを切り替えて解析中…';
+    setTimeout(() => {
+      try { render(RFA.analyze(curData, { bank }), currentFileName, curLogNote); $el('status').textContent = '解析が終わりました。ログはブラウザの外に送信されていません。'; }
+      catch (e) { $el('status').textContent = '解析できませんでした: ' + e.message; }
+    }, 30);
+  }));
 }
 
 async function handleFile(file) {
   currentFileName = file.name;
   $el('status').textContent = '読み込み中… ' + file.name;
   $el('log-picker').innerHTML = '';
+  $el('bank-picker').innerHTML = '';
+  curData = null;
   try {
     const buf = await file.arrayBuffer();
     if (/\.csv$/i.test(file.name)) {
       const data = parseCsvText(new TextDecoder('latin1').decode(new Uint8Array(buf)));
-      render(RFA.analyze(data), file.name, 'Explorer CSV');
+      curData = data; curLogNote = 'Explorer CSV';
+      render(RFA.analyze(data), file.name, curLogNote);
       $el('status').textContent = '解析が終わりました。';
       return;
     }
     bblCtx = RFDecode.openBbl(buf);
     const logs = bblCtx.logs;
+    // Scan every log once so the picker can show gov target + validity, and
+    // so the default can be the LAST VALID flight (spec A).
+    logSummaries = logs.map(() => null);
+    for (let i = 0; i < logs.length; i++) {
+      if (logs[i].error) continue;
+      $el('status').textContent = `フライト一覧を確認中… ${i + 1}/${logs.length}`;
+      await new Promise(r => setTimeout(r, 10));
+      try { logSummaries[i] = RFA.summarize(RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, i)); } catch (e) { logSummaries[i] = null; }
+    }
+    // Default = the last VALID flight. Fallbacks, in order: a log whose gate
+    // cannot be computed but that does contain flight, then the last log.
+    let def = -1;
+    logs.forEach((l, i) => { const sm = logSummaries[i]; if (!l.error && sm && sm.gate && sm.gate.valid) def = i; });
+    if (def < 0) logs.forEach((l, i) => { const sm = logSummaries[i]; if (!l.error && sm && !sm.gate && sm.flightS > 5) def = i; });
+    if (def < 0) logs.forEach((l, i) => { if (!l.error) def = i; });
+    if (def < 0) def = 0;
     const sel = $el('log-picker');
     if (logs.length > 1) {
-      sel.innerHTML = '<label>ログを選択: <select id="logsel">' +
-        logs.map((l, i) => `<option value="${i}"${l.error ? ' disabled' : ''}>Log ${i}： ${f1(l.durationS, 0)}秒 ${esc(l.craft)}${l.error ? '（エラー）' : ''}</option>`).join('') +
-        '</select></label>';
-      let best = 0, bd = -1; logs.forEach((l, i) => { if (!l.error && l.durationS > bd) { bd = l.durationS; best = i; } });
-      $el('logsel').value = String(best);
-      $el('logsel').addEventListener('change', () => decodeAndRender(+$el('logsel').value));
+      sel.innerHTML = '<span>フライトを選択: </span>' +
+        logs.map((l, i) => {
+          const sm = logSummaries[i];
+          const govTxt = sm && sm.govTarget ? ` ・ gov ${f0(sm.govTarget)} RPM` : '';
+          const gateTxt = l.error ? '（エラー）' : sm && sm.gate ? (sm.gate.valid ? ' ・ 有効' : ' ・ 無効') : '';
+          return `<button data-log="${i}"${i === def ? ' class="sel"' : ''}${l.error ? ' disabled' : ''}>#${i + 1}： ${f1(l.durationS, 0)}秒 ${esc(l.craft)}${govTxt}${gateTxt}</button>`;
+        }).join(' ');
+      sel.querySelectorAll('button[data-log]').forEach(b => b.addEventListener('click', () => {
+        sel.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b));
+        decodeAndRender(+b.dataset.log);
+      }));
     }
-    let best = 0, bd = -1; logs.forEach((l, i) => { if (!l.error && l.durationS > bd) { bd = l.durationS; best = i; } });
-    decodeAndRender(best);
+    decodeAndRender(def);
   } catch (e) {
     $el('status').textContent = '読み込めませんでした: ' + e.message;
   }
 }
 function decodeAndRender(i) {
+  curLogNote = 'フライト #' + (i + 1);
   $el('status').textContent = 'デコード＋解析中…（大きなログでは数十秒かかることがあります）';
   setTimeout(() => {
     try {
       const data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, i);
-      render(RFA.analyze(data), currentFileName, 'Log ' + i);
+      curData = data;
+      render(RFA.analyze(data), currentFileName, curLogNote);
       $el('status').textContent = '解析が終わりました。ログはブラウザの外に送信されていません。';
     } catch (e) { $el('status').textContent = '解析できませんでした: ' + e.message; }
   }, 30);
@@ -7750,6 +8257,19 @@ dz.addEventListener('dragleave', () => dz.classList.remove('over'));
 dz.addEventListener('drop', (e) => { e.preventDefault(); dz.classList.remove('over'); if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]); });
 $el('file').addEventListener('change', (e) => { if (e.target.files.length) handleFile(e.target.files[0]); });
 $el('print').addEventListener('click', () => window.print());
+$el('btn-load-before').addEventListener('click', () => $el('jsonfile').click());
+$el('jsonfile').addEventListener('change', async (e) => {
+  if (!e.target.files.length) return;
+  try {
+    const obj = JSON.parse(await e.target.files[0].text());
+    if (!obj || obj.app !== 'RF Blackbox First Check' || obj.kind !== 'before' || !obj.metrics || !obj.settings || !obj.meta) throw new Error('First Check の「前」JSON ではありません');
+    beforeData = { meta: obj.meta, settings: obj.settings, metrics: obj.metrics, source: 'JSONから読み込み' };
+    updateBeforeBar();
+    $el('status').textContent = '『前』を読み込みました： ' + beforeSummary(beforeData);
+    if (lastResult && !lastResultIsBefore) render(lastResult, lastArgs[0], lastArgs[1]);
+  } catch (err) { $el('status').textContent = '読み込めませんでした: ' + err.message; }
+  e.target.value = '';
+});
 })();
 
 </script>
