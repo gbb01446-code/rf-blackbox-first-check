@@ -64,7 +64,7 @@
 
 <footer>
   <p>How to read: <span class="badge b-fact">Confirmed</span> measured fact / <span class="badge b-maybe">Possible</span> interpretation from the log (confirm with a test flight). Recommendations assume you change one thing at a time and compare the before/after logs. This is an entry-level tool for understanding what is happening in your own log; it does not judge flight intent or feel.</p>
-  <p>The decoder uses the Rotorflight Blackbox Explorer's own parser (rotorflight-blackbox release/2.3.0, GPL). Analysis rules: recommended values are derived only from that log's own measurements / gains are always stated as base value, MasterGain or effective value / the header is treated as the profile active at log start. First Check v0.9.3</p>
+  <p>The decoder uses the Rotorflight Blackbox Explorer's own parser (rotorflight-blackbox release/2.3.0, GPL). Analysis rules: recommended values are derived only from that log's own measurements / gains are always stated as base value, MasterGain or effective value / the header is treated as the profile active at log start. First Check v0.9.4</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7365,6 +7365,8 @@ function analyze(data, opts) {
   s.filters = {
     gyroLpf: H.gyro_lowpass_hz !== undefined ? +H.gyro_lowpass_hz : (R.gyro_lowpass_hz !== undefined ? +R.gyro_lowpass_hz : null),
     gyroLpf2: H.gyro_lowpass2_hz !== undefined ? +H.gyro_lowpass2_hz : (R.gyro_lowpass2_hz !== undefined ? +R.gyro_lowpass2_hz : null),
+    gyroLpf1Type: H.gyro_soft_type !== undefined ? +H.gyro_soft_type : (R.gyro_soft_type !== undefined ? +R.gyro_soft_type : null),
+    gyroLpf2Type: H.gyro_soft2_type !== undefined ? +H.gyro_soft2_type : (R.gyro_soft2_type !== undefined ? +R.gyro_soft2_type : null),
     dynNotchCount: H.dyn_notch_count !== undefined ? +H.dyn_notch_count : (R.dyn_notch_count !== undefined ? +R.dyn_notch_count : null),
     dynNotchQ: H.dyn_notch_q !== undefined ? +H.dyn_notch_q : (R.dyn_notch_q !== undefined ? +R.dyn_notch_q : null),
     dynNotchMaxHz: H.dyn_notch_max_hz !== undefined ? +H.dyn_notch_max_hz : (R.dyn_notch_max_hz !== undefined ? +R.dyn_notch_max_hz : null),
@@ -7629,9 +7631,11 @@ function analyze(data, opts) {
     const hfMax = Math.max.apply(null, f3.axes.filter(Boolean).map(a => a.hfFilt));
     if (maxDelay > 7 && hfMax < 2.0) {
       const nc = s.filters.dynNotchCount;
+      const lpfOk = s.filters.gyroLpf && s.filters.gyroLpf1Type !== 0;
       const stepTxt = (nc !== null && nc >= 3)
         ? `first, a single-change test reducing the dynamic notch count from ${nc} → ${Math.ceil(nc / 2)}`
-        : (s.filters.gyroLpf ? `first, a single-change test raising gyro LPF from ${s.filters.gyroLpf} → ${s.filters.gyroLpf + 20} Hz` : 'first, a single-change test halving the dynamic notch count (e.g. 6 → 3) or raising gyro LPF by 20 Hz (the current settings could not be read from the header, so check them in RFSuite etc. before changing)');
+        : (lpfOk ? `first, a single-change test raising gyro LPF from ${s.filters.gyroLpf} → ${s.filters.gyroLpf + 20} Hz`
+          : (s.filters.gyroLpf1Type === 0 ? 'first, a single-change test halving the dynamic notch count (e.g. 6 → 3) (the gyro LPF is OFF, so it is not a candidate)' : 'first, a single-change test halving the dynamic notch count (e.g. 6 → 3) or raising gyro LPF by 20 Hz (the current settings could not be read from the header, so check them in RFSuite etc. before changing)'));
       add(3, 'Possible', 'Filters are heavy yet the noise is quiet (room to lighten)', `Group delay in the 5-20 Hz control band is up to ${maxDelay.toFixed(1)} ms, while the filtered HF noise is at most ${hfMax.toFixed(2)} deg/s - small, with headroom to spare.`,
         `Candidate: ${stepTxt}. Success condition: less lag without a large increase in HF noise; retreat condition: increased 1/rev residual or servo jitter.`);
     }
@@ -7768,7 +7772,19 @@ function settingsDiff(bs, as) {
     const x = bs.filters ? bs.filters[key] : null, y = as.filters ? as.filters[key] : null;
     if ((x === undefined ? null : x) !== (y === undefined ? null : y)) ch.push({ key: 'filters.' + key, label, before: x, after: y });
   };
-  cmpF('gyroLpf', 'gyro LPF'); cmpF('gyroLpf2', 'gyro LPF2');
+  // LPF types (FILTER_TYPE enum): a type change is a real change; a stored-Hz change
+  // counts only when the filter is active on at least one side. Old snapshots without
+  // type fields keep the previous Hz-only behaviour.
+  const FT = ['NONE', 'FIRST_ORDER', 'SECOND_ORDER', 'PT1', 'PT2', 'PT3', 'ORDER1', 'BUTTER', 'BESSEL', 'DAMPED'];
+  const ftName = (v) => FT[v] !== undefined ? FT[v] : String(v);
+  const bt1 = bs.filters ? bs.filters.gyroLpf1Type : undefined, at1 = as.filters ? as.filters.gyroLpf1Type : undefined;
+  const bt2 = bs.filters ? bs.filters.gyroLpf2Type : undefined, at2 = as.filters ? as.filters.gyroLpf2Type : undefined;
+  if (bt1 !== undefined && bt1 !== null && at1 !== undefined && at1 !== null && bt1 !== at1)
+    ch.push({ key: 'filters.gyroLpf1Type', label: 'gyro LPF type', before: ftName(bt1), after: ftName(at1) });
+  if (bt2 !== undefined && bt2 !== null && at2 !== undefined && at2 !== null && bt2 !== at2)
+    ch.push({ key: 'filters.gyroLpf2Type', label: 'gyro LPF2 type', before: ftName(bt2), after: ftName(at2) });
+  if (!(bt1 === 0 && at1 === 0)) cmpF('gyroLpf', 'gyro LPF');
+  if (!(bt2 === 0 && at2 === 0)) cmpF('gyroLpf2', 'gyro LPF2');
   cmpF('dynNotchCount', 'Dynamic notch count'); cmpF('dynNotchQ', 'Dynamic notch Q'); cmpF('dynNotchMaxHz', 'Dynamic notch max Hz');
   cmpF('rpmPreset', 'RPM filter preset');
   const mg = [];
@@ -8093,7 +8109,7 @@ function render(r, fileName, logNote) {
 
   // 3 filter
   html += `<section><h3>3. Filters</h3>
-    <p class="muted">Settings (as reported): gyro LPF ${esc(f0(s.filters.gyroLpf))} Hz / LPF2 ${esc(f0(s.filters.gyroLpf2))} Hz / dynamic notches: ${esc(f0(s.filters.dynNotchCount))} / RPM filter preset ${esc(f0(s.filters.rpmPreset))}</p>`;
+    <p class="muted">Settings (as reported): gyro LPF ${s.filters.gyroLpf1Type === 0 ? 'OFF' : esc(f0(s.filters.gyroLpf)) + ' Hz'} / LPF2 ${s.filters.gyroLpf2Type === 0 ? 'OFF' : esc(f0(s.filters.gyroLpf2)) + ' Hz'} / dynamic notches: ${esc(f0(s.filters.dynNotchCount))} / RPM filter preset ${esc(f0(s.filters.rpmPreset))}</p>`;
   if (f3.axes) html += table([['Axis', 'Group delay 5-20 Hz', 'HF noise raw -> filtered', 'Peak', 'Its attenuation', '1/rev attenuation / residual']].concat(
     f3.axes.map((a, i) => a ? [axN[i], f1(a.delayMs) + ' ms', f1(a.hfRaw, 2) + ' → ' + f1(a.hfFilt, 2) + ' deg/s',
       a.peakFreq ? f0(a.peakFreq) + ' Hz' : '—', a.peakAttDb ? f0(a.peakAttDb) + ' dB' : '—',
