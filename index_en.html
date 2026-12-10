@@ -64,7 +64,7 @@
 
 <footer>
   <p>How to read: <span class="badge b-fact">Confirmed</span> measured fact / <span class="badge b-maybe">Possible</span> interpretation from the log (confirm with a test flight). Recommendations assume you change one thing at a time and compare the before/after logs. This is an entry-level tool for understanding what is happening in your own log; it does not judge flight intent or feel.</p>
-  <p>The decoder uses the Rotorflight Blackbox Explorer's own parser (rotorflight-blackbox release/2.3.0, GPL). Analysis rules: recommended values are derived only from that log's own measurements / gains are always stated as base value, MasterGain or effective value / the header is treated as the profile active at log start. First Check v0.9.4</p>
+  <p>The decoder uses the Rotorflight Blackbox Explorer's own parser (rotorflight-blackbox release/2.3.0, GPL). Analysis rules: recommended values are derived only from that log's own measurements / gains are always stated as base value, MasterGain or effective value / the header is treated as the profile active at log start. First Check v0.10.0</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7509,10 +7509,104 @@ function analyze(data, opts) {
       flush(sp.length);
       axOut.fTest = tot > 200 ? { againstPct: 100 * against / tot, samples: tot } : null;
     }
+    // median-model cycle (v0.10.0): cycles of large input in the analysed segment,
+    // aligned at onset, warped to the median cycle length, median taken per point.
+    // One typical cycle of setpoint/gyro; the band is the interquartile range.
+    {
+      const spM = C['setpoint[' + ax + ']'], gyM = C['gyroADC[' + ax + ']'];
+      const L = seg[1] - seg[0];
+      if (L > fs) {
+        const smW2 = Math.max(1, Math.round(0.004 * fs));
+        const sm2 = new Float64Array(L);
+        for (let k = 0; k < L; k++) { let a2 = 0, c2 = 0; for (let j = Math.max(0, k - smW2); j <= Math.min(L - 1, k + smW2); j++) { a2 += spM[seg[0] + j]; c2++; } sm2[k] = a2 / c2; }
+        const medA = (arr) => { const s2 = [...arr].sort((x, y) => x - y); return s2[Math.floor(s2.length / 2)]; };
+        const qA = (arr, p) => { const s2 = [...arr].sort((x, y) => x - y); return s2[Math.min(s2.length - 1, Math.floor(p * s2.length))]; };
+        const cycles = [];
+        let i2 = 0;
+        while (i2 < L) {
+          if (Math.abs(sm2[i2]) > 120) {
+            let e2 = i2; while (e2 < L && Math.abs(sm2[e2]) > 120) e2++;
+            if ((e2 - i2) / fs >= 0.15) {
+              const run = []; for (let k = i2; k < e2; k++) run.push(sm2[k]);
+              const P = medA(run);
+              if (Math.abs(P) >= 120) {
+                let on = i2; while (on > 0 && Math.sign(sm2[on - 1]) === Math.sign(P) && Math.abs(sm2[on - 1]) > 0.5 * Math.abs(P)) on--;
+                let off = e2; while (off < L && Math.sign(sm2[off]) === Math.sign(P) && Math.abs(sm2[off]) > 0.3 * Math.abs(P)) off++;
+                const w0 = Math.max(0, on - Math.round(0.08 * fs)), w1 = Math.min(L, off + Math.round(0.20 * fs));
+                const durS = (w1 - w0) / fs;
+                if (durS >= 0.3 && durS <= 1.6) cycles.push({ w0, w1, P });
+                i2 = w1; continue;
+              }
+            }
+            i2 = e2; continue;
+          }
+          i2++;
+        }
+        if (cycles.length >= 5) {
+          const N = 160;
+          const durMs = medA(cycles.map(c => (c.w1 - c.w0) / fs * 1000));
+          const gSp = [], gGy = [];
+          for (const c of cycles) {
+            const oSp = [], oGy = [];
+            for (let k = 0; k < N; k++) {
+              const pos = c.w0 + (c.w1 - c.w0) * k / (N - 1);
+              const i0 = Math.floor(pos), i1 = Math.min(L - 1, i0 + 1), fr = pos - i0;
+              oSp.push((sm2[i0] * (1 - fr) + sm2[i1] * fr) / c.P);
+              oGy.push((gyM[seg[0] + i0] * (1 - fr) + gyM[seg[0] + i1] * fr) / c.P);
+            }
+            gSp.push(oSp); gGy.push(oGy);
+          }
+          const medSp = [], medGy = [], q1Gy = [], q3Gy = [], tt = [];
+          for (let k = 0; k < N; k++) {
+            medSp.push(+medA(gSp.map(g => g[k])).toFixed(3));
+            const col = gGy.map(g => g[k]);
+            medGy.push(+medA(col).toFixed(3)); q1Gy.push(+qA(col, 0.25).toFixed(3)); q3Gy.push(+qA(col, 0.75).toFixed(3));
+            tt.push(Math.round(durMs * k / (N - 1)));
+          }
+          let peak = -Infinity; for (const v of medGy) peak = Math.max(peak, v);
+          axOut.model = { n: cycles.length, plateau: Math.round(medA(cycles.map(c => Math.abs(c.P)))), durMs: Math.round(durMs), peak: +peak.toFixed(2), t: tt, sp: medSp, gy: medGy, q1: q1Gy, q3: q3Gy };
+        }
+      }
+    }
     if (has('axisD[' + ax + ']')) axOut.dRms = rms(F('axisD[' + ax + ']'));
     if (has('axisP[' + ax + ']')) axOut.pRms = rms(F('axisP[' + ax + ']'));
     if (has('axisF[' + ax + ']')) axOut.fRms = rms(F('axisF[' + ax + ']'));
     b.axes.push(axOut);
+  }
+  // representative-window chart series (v0.10.0): per axis, the strongest sustained
+  // input run (|sp|>120, the F-test threshold) inside the analysed segment, +-0.3 s,
+  // capped at 3 s; fallback = 2 s around the segment peak when no run reaches 0.25 s.
+  b.charts = [];
+  for (let ax = 0; ax < 3; ax++) {
+    const spC = C['setpoint[' + ax + ']'], gyC = C['gyroADC[' + ax + ']'];
+    if (!spC || !gyC || seg[1] - seg[0] < 100) { b.charts.push(null); continue; }
+    let bestS = -1, bestE = -1, runS = -1;
+    for (let i = seg[0]; i < seg[1]; i++) {
+      if (Math.abs(spC[i]) > 120) { if (runS < 0) runS = i; }
+      else { if (runS >= 0 && i - runS > bestE - bestS) { bestS = runS; bestE = i; } runS = -1; }
+    }
+    if (runS >= 0 && seg[1] - runS > bestE - bestS) { bestS = runS; bestE = seg[1]; }
+    let wS, wE;
+    if (bestS >= 0 && (bestE - bestS) / fs >= 0.25) {
+      const m = Math.round(0.3 * fs);
+      wS = Math.max(seg[0], bestS - m); wE = Math.min(seg[1], bestE + m);
+      const cap = Math.round(3 * fs);
+      if (wE - wS > cap) { const c = Math.round((bestS + bestE) / 2); wS = Math.max(seg[0], c - Math.round(cap / 2)); wE = Math.min(seg[1], wS + cap); }
+    } else {
+      let pk = seg[0]; for (let i = seg[0]; i < seg[1]; i++) if (Math.abs(spC[i]) > Math.abs(spC[pk])) pk = i;
+      if (Math.abs(spC[pk]) < 40) { b.charts.push(null); continue; }
+      const half = Math.round(1 * fs);
+      wS = Math.max(seg[0], pk - half); wE = Math.min(seg[1], pk + half);
+    }
+    const stride = Math.max(1, Math.ceil((wE - wS) / 400));
+    const ser = { axis: ax, t: [], sp: [], gy: [], P: [], I: [], D: [], F: [], O: [] };
+    const src = { sp: spC, gy: gyC, P: C['axisP[' + ax + ']'], I: C['axisI[' + ax + ']'], D: C['axisD[' + ax + ']'], F: C['axisF[' + ax + ']'], O: C['axisO[' + ax + ']'] };
+    for (let i = wS; i < wE; i += stride) {
+      ser.t.push(+((t[i] - t[wS]) / 1e6).toFixed(3));
+      for (const k of ['sp', 'gy', 'P', 'I', 'D', 'F', 'O']) ser[k].push(src[k] ? +src[k][i].toFixed(1) : null);
+    }
+    ser.t0S = +tSec[wS].toFixed(2); ser.durS = +((t[wE - 1] - t[wS]) / 1e6).toFixed(2);
+    b.charts.push(ser);
   }
   // gyro derivative noise (deg/s per ms) from quiet in-flight windows:
   // 0.5 s stretches with all setpoints < 20 deg/s and gyro rms < 25 deg/s.
@@ -8036,6 +8130,61 @@ function table(rows) {
   return `<table>${rows.map(r => `<tr>${r.map((c, i) => i === 0 ? `<th>${c}</th>` : `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
 }
 
+// ---- response figures (v0.10.0): per axis, the median-model cycle (one typical
+// cycle of setpoint/gyro) and the step response (average over sharp inputs).
+// Both are built from the same segment and data as the table above them. ----
+function svgStepResp(a) {
+  const r = a.resp;
+  const W = 640, H = 215, x0 = 44, x1 = W - 10, y0 = 12, y1 = H - 26;
+  let yMax = 2.0; for (const v of r.mean) yMax = Math.max(yMax, v);
+  yMax = Math.ceil(yMax * 2) / 2;
+  const X = (ms) => x0 + ms / 500 * (x1 - x0), Y = (v) => y0 + (yMax - v) / yMax * (y1 - y0);
+  let s = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img">`;
+  for (const gy of [0.5, 1.0, 1.5, 2.0]) if (gy < yMax) s += `<line x1="${x0}" y1="${Y(gy)}" x2="${x1}" y2="${Y(gy)}" stroke="${gy === 1.0 ? '#999' : '#e2e2e2'}" ${gy === 1.0 ? 'stroke-dasharray="5 4"' : ''}/><text x="6" y="${Y(gy) + 4}" font-size="11" fill="#777">${gy.toFixed(1)}</text>`;
+  for (const tr of r.traces) s += `<polyline fill="none" stroke="#93c5fd" stroke-width="1" opacity="0.55" points="${tr.map((v, k) => X(k * 2).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
+  s += `<polyline fill="none" stroke="#dc2626" stroke-width="2.2" points="${r.mean.map((v, k) => X(r.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
+  s += `<text x="${x0}" y="${H - 8}" font-size="11" fill="#555">time since input start (ms) -></text>`;
+  s += `<text x="${x1 - 250}" y="${y0 + 12}" font-size="11" fill="#dc2626">mean (red) / individual responses (pale blue)</text></svg>`;
+  return s;
+}
+function svgModel(a) {
+  const m = a.model;
+  const W = 640, H = 300, x0 = 44, x1 = W - 10, y0 = 12, y1 = H - 26;
+  let yHi = 1.3, yLo = -0.4;
+  for (let k = 0; k < m.t.length; k++) { yHi = Math.max(yHi, m.q3[k]); yLo = Math.min(yLo, m.q1[k]); }
+  yHi = Math.ceil(yHi * 5) / 5; yLo = Math.floor(yLo * 5) / 5;
+  const X = (ms) => x0 + ms / m.durMs * (x1 - x0), Y = (v) => y0 + (yHi - v) / (yHi - yLo) * (y1 - y0);
+  let s = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img">`;
+  s += `<line x1="${x0}" y1="${Y(1)}" x2="${x1}" y2="${Y(1)}" stroke="#999" stroke-dasharray="5 4"/><text x="6" y="${Y(1) + 4}" font-size="11" fill="#777">1.0</text>`;
+  s += `<line x1="${x0}" y1="${Y(0)}" x2="${x1}" y2="${Y(0)}" stroke="#ccc"/><text x="6" y="${Y(0) + 4}" font-size="11" fill="#777">0</text>`;
+  const band = m.q3.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ') + ' ' + m.q1.map((v, k) => X(m.t[m.t.length - 1 - k]).toFixed(1) + ',' + Y(m.q1[m.t.length - 1 - k]).toFixed(1)).join(' ');
+  s += `<polygon points="${band}" fill="rgba(220,38,38,0.12)"/>`;
+  s += `<polyline fill="none" stroke="#b58900" stroke-width="1.8" points="${m.sp.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
+  s += `<polyline fill="none" stroke="#dc2626" stroke-width="2.2" points="${m.gy.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
+  s += `<text x="${x0}" y="${H - 8}" font-size="11" fill="#555">time (ms) ->  yellow = setpoint, red = gyro, band = interquartile range</text></svg>`;
+  return s;
+}
+function stepRespHtml(b) {
+  const axN = ['Roll', 'Pitch', 'Yaw'];
+  const parts = [];
+  b.axes.forEach((a, i) => {
+    if (!a || (!a.resp && !a.model)) return;
+    let blk = `<h4>${axN[i]}</h4>`;
+    if (a.model) {
+      const m = a.model;
+      blk += `<p class="muted">Median model (n=${m.n}): cycles of large input aligned at onset, warped to the median length of ${m.durMs} ms, with the median taken at each point - one typical cycle. Median plateau ${m.plateau} deg/s, gyro peak ${m.peak.toFixed(2)}. The band is the interquartile range, the variation between cycles.</p>` + svgModel(a);
+    }
+    if (a.resp) {
+      const r = a.resp;
+      blk += `<p class="muted">Step response (n=${r.n}): sharp inputs (a plateau of 120 deg/s or more) are detected, aligned at the moment the input reaches half the plateau, and the gyro, divided by the plateau, is averaged. Each response is cut when its input leaves the plateau, so a reversal cannot fake a droop. 1.0 is exactly on command; above 1.0 is overshoot. ` +
+        `Peak <strong>${r.peak.toFixed(2)}</strong> (at ${r.peakMs} ms) / <strong>${r.endVal.toFixed(2)}</strong> at ${r.endMs} ms${r.rise90 !== null ? ` / reaches 0.9 at ${r.rise90} ms` : ''}.</p>` + svgStepResp(a);
+    }
+    parts.push(blk);
+  });
+  if (!parts.length) return '';
+  return `<h4>Response shape (figures)</h4><p class="muted">The detail is the median model (one typical cycle); the overview is the step response (the average response to sharp inputs). Both are built from the same log and segment as the table above.</p>` + parts.join('');
+}
+
 function render(r, fileName, logNote) {
   lastResult = r; lastArgs = [fileName, logNote]; lastResultIsBefore = false;
   const m = r.meta, s = r.settings, b = r.basic, f3 = r.filter, h = r.health;
@@ -8103,6 +8252,7 @@ function render(r, fileName, logNote) {
       a.fTest ? f0(a.fTest.againstPct) + '%' : '—', a.dRms !== undefined ? f1(a.dRms, 1) : '—',
       b.noise[i] !== null && b.noise[i] !== undefined ? f1(b.noise[i], 2) + ' /ms' : '—'] : [axN[i], '—', '—', '—', '—', '—', '—']))) +
     `<p class="muted">A tracking slope of 1.00 means the gyro matches the setpoint. The F-excess test is the share of samples where the I term pushes in the opposite direction during sustained large inputs (higher means F excess is suspected). The derivative noise is the gyro derivative RMS in quiet flight segments, the yardstick that sets the upper limit for D.</p>`;
+  html += stepRespHtml(b);
   if (b.yawBands) html += `<h4>Yaw by collective band</h4>` + table([
     ['Yaw error P95 (mid band / deep collective)', f0(b.yawBands.midP95) + ' / ' + f0(b.yawBands.deepP95) + ' deg/s', 'I-term mean (deep band)', f0(b.yawBands.deepIMean)]]) ;
   html += `</section>`;
