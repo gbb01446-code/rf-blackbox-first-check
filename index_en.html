@@ -64,7 +64,7 @@
 
 <footer>
   <p>How to read: <span class="badge b-fact">Confirmed</span> measured fact / <span class="badge b-maybe">Possible</span> interpretation from the log (confirm with a test flight). Recommendations assume you change one thing at a time and compare the before/after logs. This is an entry-level tool for understanding what is happening in your own log; it does not judge flight intent or feel.</p>
-  <p>The decoder uses the Rotorflight Blackbox Explorer's own parser (rotorflight-blackbox release/2.3.0, GPL). Analysis rules: recommended values are derived only from that log's own measurements / gains are always stated as base value, MasterGain or effective value / the header is treated as the profile active at log start. First Check v0.10.0</p>
+  <p>The decoder uses the Rotorflight Blackbox Explorer's own parser (rotorflight-blackbox release/2.3.0, GPL). Analysis rules: recommended values are derived only from that log's own measurements / gains are always stated as base value, MasterGain or effective value / the header is treated as the profile active at log start. First Check v0.11.0</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7374,6 +7374,14 @@ function analyze(data, opts) {
     rpmQroll: pidArr('gyro_rpm_notch_q_roll'),
   };
   s.govPID = pidArr('govPID');
+  // I-term relax (Rotorflight): type 0=OFF / 1=RP / 2=RPY (axis selection),
+  // cutoff per axis (lower = stronger bounce-back suppression), level per axis
+  // when the header carries it.
+  s.relax = {
+    type: H.iterm_relax_type !== undefined ? +H.iterm_relax_type : (R.iterm_relax_type !== undefined ? +R.iterm_relax_type : null),
+    cutoff: pidArr('iterm_relax_cutoff'),
+    level: pidArr('iterm_relax_level'),
+  };
   s.debugMode = H.debugModeName || null;
 
   // MasterGain estimation: axisP = baseP * k * MG * axisError, k=0.00666 cyclic / 0.0666 yaw
@@ -7514,6 +7522,7 @@ function analyze(data, opts) {
     // One typical cycle of setpoint/gyro; the band is the interquartile range.
     {
       const spM = C['setpoint[' + ax + ']'], gyM = C['gyroADC[' + ax + ']'];
+      const iM = C['axisI[' + ax + ']'], dM = C['axisD[' + ax + ']'], fM = C['axisF[' + ax + ']'];
       const L = seg[1] - seg[0];
       if (L > fs) {
         const smW2 = Math.max(1, Math.round(0.004 * fs));
@@ -7545,32 +7554,131 @@ function analyze(data, opts) {
         if (cycles.length >= 5) {
           const N = 160;
           const durMs = medA(cycles.map(c => (c.w1 - c.w0) / fs * 1000));
-          const gSp = [], gGy = [];
+          const gSp = [], gGy = [], gI = [], gD = [], gF = [];
           for (const c of cycles) {
-            const oSp = [], oGy = [];
+            const oSp = [], oGy = [], oI = [], oD = [], oF = [];
             for (let k = 0; k < N; k++) {
               const pos = c.w0 + (c.w1 - c.w0) * k / (N - 1);
               const i0 = Math.floor(pos), i1 = Math.min(L - 1, i0 + 1), fr = pos - i0;
               oSp.push((sm2[i0] * (1 - fr) + sm2[i1] * fr) / c.P);
               oGy.push((gyM[seg[0] + i0] * (1 - fr) + gyM[seg[0] + i1] * fr) / c.P);
+              const interp = (col) => col ? (col[seg[0] + i0] * (1 - fr) + col[seg[0] + i1] * fr) / c.P : 0;
+              oI.push(interp(iM)); oD.push(interp(dM)); oF.push(interp(fM));
             }
-            gSp.push(oSp); gGy.push(oGy);
+            gSp.push(oSp); gGy.push(oGy); gI.push(oI); gD.push(oD); gF.push(oF);
           }
-          const medSp = [], medGy = [], q1Gy = [], q3Gy = [], tt = [];
+          const medSp = [], medGy = [], q1Gy = [], q3Gy = [], tt = [], medI = [], medD = [], medF = [];
           for (let k = 0; k < N; k++) {
             medSp.push(+medA(gSp.map(g => g[k])).toFixed(3));
             const col = gGy.map(g => g[k]);
             medGy.push(+medA(col).toFixed(3)); q1Gy.push(+qA(col, 0.25).toFixed(3)); q3Gy.push(+qA(col, 0.75).toFixed(3));
             tt.push(Math.round(durMs * k / (N - 1)));
+            medI.push(+medA(gI.map(g => g[k])).toFixed(3));
+            medD.push(+medA(gD.map(g => g[k])).toFixed(3));
+            medF.push(+medA(gF.map(g => g[k])).toFixed(3));
           }
           let peak = -Infinity; for (const v of medGy) peak = Math.max(peak, v);
-          axOut.model = { n: cycles.length, plateau: Math.round(medA(cycles.map(c => Math.abs(c.P)))), durMs: Math.round(durMs), peak: +peak.toFixed(2), t: tt, sp: medSp, gy: medGy, q1: q1Gy, q3: q3Gy };
+          // trapezoid input model from the median setpoint shape (v0.11)
+          const crossMs = (th, from, up) => { for (let k = from; k < N; k++) if (up ? medSp[k] >= th : medSp[k] < th) return tt[k]; return Math.round(durMs); };
+          const rampEnds = (ta, tb) => { const sl = 0.8 / Math.max(1, tb - ta); return [Math.max(0, Math.round(ta - 0.1 / sl)), Math.round(tb + 0.1 / sl)]; };
+          const [tr0, tr1] = rampEnds(crossMs(0.1, 0, true), crossMs(0.9, 0, true));
+          const [tf0, tf1] = rampEnds(crossMs(0.9, Math.floor(N / 3), false), crossMs(0.1, Math.floor(N / 3), false));
+          let fMax = 0, dMax = 0, stopOver = -Infinity;
+          for (let k = 0; k < N; k++) { fMax = Math.max(fMax, Math.abs(medF[k])); dMax = Math.max(dMax, Math.abs(medD[k])); }
+          for (let k = 0; k < N; k++) if (tt[k] >= tf0) stopOver = Math.max(stopOver, medGy[k] - medSp[k]);
+          axOut.model = { n: cycles.length, plateau: Math.round(medA(cycles.map(c => Math.abs(c.P)))), durMs: Math.round(durMs), peak: +peak.toFixed(2), t: tt, sp: medSp, gy: medGy, q1: q1Gy, q3: q3Gy,
+            medI, medD, medF, trap: [tr0, tr1, tf0, Math.min(Math.round(durMs), tf1)], fMax: +fMax.toFixed(3), dMax: +dMax.toFixed(3), stopOver: +stopOver.toFixed(2) };
         }
       }
     }
     if (has('axisD[' + ax + ']')) axOut.dRms = rms(F('axisD[' + ax + ']'));
     if (has('axisP[' + ax + ']')) axOut.pRms = rms(F('axisP[' + ax + ']'));
     if (has('axisF[' + ax + ']')) axOut.fRms = rms(F('axisF[' + ax + ']'));
+    // I / Relax measurements (v0.11): release events, windup plateau, quiet steady state.
+    // I itself is the pilot's feel territory; these only screen for excess/deficiency
+    // and for the Relax (transient clean-up) pattern. Thresholds are relative and
+    // provisional pending calibration on outside logs (550-700 centred).
+    if (has('axisI[' + ax + ']') && seg[1] - seg[0] > fs) {
+      const spR = C['setpoint[' + ax + ']'], gyR = C['gyroADC[' + ax + ']'], ivR = C['axisI[' + ax + ']'];
+      const pvR = C['axisP[' + ax + ']'];
+      const L = seg[1] - seg[0];
+      const smW3 = Math.max(1, Math.round(0.004 * fs));
+      const sm3 = new Float64Array(L);
+      for (let k = 0; k < L; k++) { let a3 = 0, c3 = 0; for (let j = Math.max(0, k - smW3); j <= Math.min(L - 1, k + smW3); j++) { a3 += spR[seg[0] + j]; c3++; } sm3[k] = a3 / c3; }
+      const medB = (arr) => { const s3 = [...arr].sort((x, y) => x - y); return s3.length ? s3[Math.floor(s3.length / 2)] : null; };
+      // release events: sustained |sp|>120, then input held near zero >=0.12 s
+      const rel = [];
+      let i3 = 0;
+      while (i3 < L) {
+        if (Math.abs(sm3[i3]) > 120) {
+          let e3 = i3; while (e3 < L && Math.abs(sm3[e3]) > 120) e3++;
+          if ((e3 - i3) / fs >= 0.15) {
+            const sgn = Math.sign(sm3[i3]);
+            const run3 = []; for (let k = i3; k < e3; k++) run3.push(sm3[k]);
+            const P3 = medB(run3);
+            let r3 = e3; while (r3 < L && Math.abs(sm3[r3]) >= 40 && Math.sign(sm3[r3]) === sgn) r3++;
+            if (r3 < L && Math.abs(sm3[r3]) < 40) {
+              let q3 = 0; while (r3 + q3 < L && Math.abs(sm3[r3 + q3]) < 60) q3++;
+              if (q3 / fs >= 0.12) {
+                const gi = seg[0] + r3;
+                let early = -Infinity, late = -Infinity;
+                for (let k = 0; k < Math.round(0.35 * fs) && gi + k < seg[1]; k++) {
+                  const v = sgn * gyR[gi + k] / Math.abs(P3);
+                  if (k < 0.08 * fs) early = Math.max(early, v); else late = Math.max(late, v);
+                }
+                rel.push({ iRel: -sgn * ivR[gi], early, late });
+                i3 = r3 + q3; continue;
+              }
+            }
+            i3 = e3; continue;
+          }
+          i3 = e3; continue;
+        }
+        i3++;
+      }
+      // windup plateau: longest near-constant stretch of |I| above its P90
+      const iAbs = []; for (let k = seg[0]; k < seg[1]; k++) iAbs.push(Math.abs(ivR[k]));
+      const iSorted = Float64Array.from(iAbs).sort();
+      const iP90 = iSorted[Math.floor(0.9 * iSorted.length)], iP995 = iSorted[Math.floor(0.995 * iSorted.length)];
+      let longest = 0, curRun = 0, prevI = null;
+      for (let k = seg[0]; k < seg[1]; k++) {
+        const v = Math.abs(ivR[k]);
+        if (v > iP90 && prevI !== null && Math.abs(v - prevI) <= 0.03 * Math.max(1, iP995)) { curRun++; longest = Math.max(longest, curRun); }
+        else curRun = v > iP90 ? 1 : 0;
+        prevI = v;
+      }
+      // quiet steady state (same window rule as the derivative-noise yardstick)
+      const winLen = Math.round(0.5 * fs);
+      let qErr = [], qP = [], qI = [];
+      if (has('setpoint[0]') && has('gyroADC[0]')) {
+        for (let s0 = seg[0]; s0 + winLen <= seg[1]; s0 += winLen) {
+          let quiet = true;
+          for (let i = s0; i < s0 + winLen && quiet; i++)
+            for (let a2 = 0; a2 < 3; a2++)
+              if (Math.abs(C['setpoint[' + a2 + ']'][i]) >= 20 || Math.abs(C['gyroADC[' + a2 + ']'][i]) >= 40) { quiet = false; break; }
+          if (!quiet) continue;
+          for (let i = s0; i < s0 + winLen; i++) { qErr.push(spR[i] - gyR[i]); if (pvR) qP.push(Math.abs(pvR[i])); qI.push(Math.abs(ivR[i])); }
+        }
+      }
+      axOut.iRelax = {
+        relN: rel.length,
+        iRelMed: rel.length ? medB(rel.map(r => r.iRel)) : null,
+        iRelRatio: rel.length && axOut.fRms > 0 ? medB(rel.map(r => r.iRel)) / axOut.fRms : null,
+        reboundEarly: rel.length ? +medB(rel.map(r => r.early)).toFixed(2) : null,
+        reboundLate: rel.length ? +medB(rel.map(r => r.late)).toFixed(2) : null,
+        windupS: +(longest / fs).toFixed(2),
+        quietN: qErr.length,
+        steadyErr: qErr.length ? +(qErr.reduce((a, v) => a + v, 0) / qErr.length).toFixed(1) : null,
+        steadyP: qP.length ? Math.round(qP.reduce((a, v) => a + v, 0) / qP.length) : null,
+        steadyI: qI.length ? Math.round(qI.reduce((a, v) => a + v, 0) / qI.length) : null,
+      };
+    }
+    // figure proposal (v0.11): one per axis, same thresholds as the findings so
+    // the figure and the comments cannot disagree.
+    axOut.proposal = null;
+    if (ax < 2 && axOut.fTest && axOut.fTest.againstPct >= 60) axOut.proposal = 'F';
+    else if (ax < 2 && axOut.model && axOut.model.fMax > 0 && axOut.model.dMax < 0.05 * axOut.model.fMax && axOut.model.stopOver >= 0.15) axOut.proposal = 'D';
+    else if (ax < 2 && ((axOut.lagMs !== undefined && axOut.lagMs >= 28 && axOut.lagCorr > 0.7) || (axOut.slope === axOut.slope && axOut.slope < 0.9))) axOut.proposal = 'P';
     b.axes.push(axOut);
   }
   // representative-window chart series (v0.10.0): per axis, the strongest sustained
@@ -7686,6 +7794,7 @@ function analyze(data, opts) {
 
   // ---------- findings (priority ordered) ----------
   const fd = [];
+  const axNames0 = ['Roll', 'Pitch', 'Yaw'];
   const add = (pri, tier, title, body, action) => fd.push({ pri, tier, title, body, action });
   // NOTE (user feedback 2026-11-29): safety/health items do NOT belong in the
   // priority list - they live only in the section-4 safety check verdicts.
@@ -7699,6 +7808,18 @@ function analyze(data, opts) {
   if (fWorst && fWorst.againstPct >= 60) {
     const fCur = s.rollPID ? s.rollPID[3] : null;
     add(2, 'Possible', 'Suspected excessive feedforward (F)', `In segments equivalent to continuous flips, the I term opposed the setpoint up to ${fWorst.againstPct.toFixed(0)}% of the time. Ideally the I term should stay near 0 in these segments.`, fCur !== null && fCur !== undefined ? `Candidate (single-change test): lower the shared cyclic F (base value) from ${fCur} → ${fCur - 10} and log the same moves again. Success condition: less I-term opposition; retreat condition: the entry and exit of moves feel duller.` : 'Candidate (single-change test): first lower the shared cyclic F by 10 (e.g. 100 → 90) and log the same moves again. Success condition: less I-term opposition; retreat condition: the entry and exit of moves feel duller.');
+  }
+  // I-term Relax candidate (v0.11): only when F is NOT excessive - Relax must not
+  // be used to thin out an F-excess symptom (ordering F -> Relax -> P/D).
+  if (!(fWorst && fWorst.againstPct >= 60) && s.relax && s.relax.type) {
+    for (const ax of [0, 1]) {
+      const a = b.axes[ax], ir = a && a.iRelax;
+      if (!ir || ir.relN < 4 || ir.iRelRatio === null || ir.iRelRatio < 0.35 || ir.reboundLate === null || ir.reboundLate < 0.15) continue;
+      const cut = s.relax.cutoff ? s.relax.cutoff[ax] : null;
+      const cutTxt = cut ? `Candidate (single-change test): ${axNames0[ax]} iterm relax cutoff (base value) from ${cut} to ${Math.max(1, Math.round(cut * 0.8))} Hz. ` : 'Candidate (single-change test): lower the iterm relax cutoff to 0.8x its current value (the current value could not be read from the header, so confirm it before changing). ';
+      add(3, 'Possible', `${axNames0[ax]} I may be releasing at stops`, `Across ${ir.relN} stops (median), at the moment the input stopped the I term was pushing against the input direction by ${ir.iRelMed.toFixed(0)} (${ir.iRelRatio.toFixed(2)}x the F-term RMS), and the rebound afterwards was ${ir.reboundLate.toFixed(2)} of the plateau. Signs of F excess are weak, so the Relax clean-up may be what is left over.`,
+        cutTxt + 'Success: the rebound at stops shrinks. Retreat: the holding feel in turns thins out. The I gain itself is feel territory and is not touched here.');
+    }
   }
   // roll/pitch D = 0 with noise-parity estimate
   const dStepByAxis = {};
@@ -7776,6 +7897,24 @@ function analyze(data, opts) {
     const pid = ax === 0 ? s.rollPID : ax === 1 ? s.pitchPID : s.yawPID;
     if (pid) chk('Info', `${axN[ax]} D`, pid[2] > 0 ? `Base D=${pid[2]}; in-flight D term RMS is ${(a.dRms || 0).toFixed(1)}. Derivative noise is ${b.noise[ax] !== null && b.noise[ax] !== undefined ? b.noise[ax].toFixed(2) + ' deg/s/ms' : 'not measurable'}.` : `Base D=0 (unused). Derivative noise is ${b.noise[ax] !== null && b.noise[ax] !== undefined ? b.noise[ax].toFixed(2) + ' deg/s/ms' : 'not measurable'}.`,
         pid[2] > 0 ? `It is fine as it is. Only if stops misbehave or the servos buzz, lower it in steps of 5, like ${pid[2]} → ${Math.max(0, pid[2] - 5)}, and re-check (this step of 5 is a convention aligned with P/F, not a value derived from measurement).` : (dStepByAxis[ax] !== undefined ? `Only if you want crisper stops, try just one change using the candidate value above (0 → ${dStepByAxis[ax]}). Otherwise 0 is fine as it is.` : 'No candidate was produced. 0 is fine as it is for now.'));
+    if (a.iRelax) {
+      const ir = a.iRelax;
+      const fExcess = a.fTest && a.fTest.againstPct >= 60;
+      let verdict = 'no signs', lv = 'Info';
+      if (!fExcess && ((ir.windupS >= 2) || (ir.iRelRatio !== null && ir.iRelRatio >= 0.5 && ir.reboundLate !== null && ir.reboundLate >= 0.2))) { verdict = 'leaning excess'; lv = 'Check needed'; }
+      else if (ir.steadyErr !== null && Math.abs(ir.steadyErr) >= 5 && ir.steadyP !== null && ir.steadyI !== null && ir.steadyP > ir.steadyI) { verdict = 'leaning deficient'; lv = 'Check needed'; }
+      chk(lv, `${axN[ax]} I (excess/deficiency screen)`,
+        `Verdict: "${verdict}" (non-binding reference; the final I decision is the feel in turns). Evidence: longest windup plateau ${ir.windupS.toFixed(1)} s${ir.relN ? `, I pushback at stops ${ir.iRelRatio !== null ? ir.iRelRatio.toFixed(2) : '—'}x the F-term RMS (n=${ir.relN})` : ''}${ir.steadyErr !== null ? `, steady error in quiet flight ${ir.steadyErr.toFixed(1)} deg/s, P shouldering |P| ${ir.steadyP} vs |I| ${ir.steadyI}` : ''}. ${fExcess ? 'The I pushback is explained by F excess, so this is not judged as I excess. ' : ''}Thresholds are provisional relative values.`,
+        verdict === 'no signs' ? 'No action needed. Keep the I value your feel settled on.' : 'No value is asserted. If this disagrees with your feel, treat the disagreement itself as the material.');
+      if (ax < 2 && s.relax && s.relax.type !== null && s.relax.type !== undefined) {
+        const typeName = ['OFF', 'RP', 'RPY'][s.relax.type] || ('type ' + s.relax.type);
+        const cut = s.relax.cutoff ? s.relax.cutoff[ax] : null;
+        const covered = s.relax.type === 2 || (s.relax.type === 1 && ax < 2);
+        chk('Info', `${axN[ax]} I-term Relax`,
+          `Setting: ${typeName}${cut !== null && cut !== undefined ? `, cutoff ${cut} Hz` : ''}${s.relax.level && s.relax.level[ax] !== undefined ? `, level ${s.relax.level[ax]}` : ''} (header-declared). ${covered ? '' : 'This axis is outside the Relax selection. '}${ir.relN ? `Across ${ir.relN} stops (median): I pushback at release ${ir.iRelRatio !== null ? ir.iRelRatio.toFixed(2) : '—'}x the F-term RMS, rebound immediate ${ir.reboundEarly !== null ? ir.reboundEarly.toFixed(2) : '—'} / delayed ${ir.reboundLate !== null ? ir.reboundLate.toFixed(2) : '—'} (of plateau).` : 'Too few stops to measure the release.'}`,
+          fExcess ? 'F excess comes first. Do not thin the symptom out with Relax.' : 'Only if the rebound at stops matches your feel, check the candidate above (lower the cutoff as a single-change test). Otherwise no action is needed.');
+      }
+    }
     if (has('setpoint[' + ax + ']')) { const sp = F('setpoint[' + ax + ']'); if (sp) chk('Info', `${axN[ax]} measured rate`, `The maximum setpoint in flight (P99.5) was about ${pct(sp.map(v => Math.abs(v)), 99.5).toFixed(0)} deg/s.`, 'Use this as the yardstick when the rate feels like it is "not reaching / overshooting" compared with the configured rate. If it does not feel that way, no change is needed.'); }
   }
   if (s.cyclicMG) chk('Info', 'MasterGain (estimated from measurement)', `Cyclic about ${(s.cyclicMG * 100).toFixed(0)}%${s.masterGain.yaw ? `, Yaw about ${(s.masterGain.yaw.mg * 100).toFixed(0)}%` : ''}. The header PID values are base values; the effective gains are those multiplied by this factor.`, 'No action is normally needed. When you touch the gains, think in terms of "effective = base x this factor".');
@@ -8130,59 +8269,72 @@ function table(rows) {
   return `<table>${rows.map(r => `<tr>${r.map((c, i) => i === 0 ? `<th>${c}</th>` : `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
 }
 
-// ---- response figures (v0.10.0): per axis, the median-model cycle (one typical
-// cycle of setpoint/gyro) and the step response (average over sharp inputs).
-// Both are built from the same segment and data as the table above them. ----
-function svgStepResp(a) {
-  const r = a.resp;
-  const W = 640, H = 215, x0 = 44, x1 = W - 10, y0 = 12, y1 = H - 26;
-  let yMax = 2.0; for (const v of r.mean) yMax = Math.max(yMax, v);
-  yMax = Math.ceil(yMax * 2) / 2;
-  const X = (ms) => x0 + ms / 500 * (x1 - x0), Y = (v) => y0 + (yMax - v) / yMax * (y1 - y0);
-  let s = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img">`;
-  for (const gy of [0.5, 1.0, 1.5, 2.0]) if (gy < yMax) s += `<line x1="${x0}" y1="${Y(gy)}" x2="${x1}" y2="${Y(gy)}" stroke="${gy === 1.0 ? '#999' : '#e2e2e2'}" ${gy === 1.0 ? 'stroke-dasharray="5 4"' : ''}/><text x="6" y="${Y(gy) + 4}" font-size="11" fill="#777">${gy.toFixed(1)}</text>`;
-  for (const tr of r.traces) s += `<polyline fill="none" stroke="#93c5fd" stroke-width="1" opacity="0.55" points="${tr.map((v, k) => X(k * 2).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
-  s += `<polyline fill="none" stroke="#dc2626" stroke-width="2.2" points="${r.mean.map((v, k) => X(r.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
-  s += `<text x="${x0}" y="${H - 8}" font-size="11" fill="#555">time since input start (ms) -></text>`;
-  s += `<text x="${x1 - 250}" y="${y0 + 12}" font-size="11" fill="#dc2626">mean (red) / individual responses (pale blue)</text></svg>`;
-  return s;
-}
-function svgModel(a) {
+// ---- response figures (v0.11.0): per axis, one tall median-model mountain
+// (trapezoid input model + gyro) and three short strips (F/D/P) under it, each
+// strip carrying the trapezoid so it reads on its own. Current state only; the
+// proposal line follows from the graph. A term with no real shape is drawn flat
+// (scale floor = 5% of the F peak) instead of amplifying noise. ----
+function svgMountain(a) {
   const m = a.model;
-  const W = 640, H = 300, x0 = 44, x1 = W - 10, y0 = 12, y1 = H - 26;
+  const W = 640, H = 320, x0 = 44, x1 = W - 10, y0 = 12, y1 = H - 26;
   let yHi = 1.3, yLo = -0.4;
   for (let k = 0; k < m.t.length; k++) { yHi = Math.max(yHi, m.q3[k]); yLo = Math.min(yLo, m.q1[k]); }
   yHi = Math.ceil(yHi * 5) / 5; yLo = Math.floor(yLo * 5) / 5;
   const X = (ms) => x0 + ms / m.durMs * (x1 - x0), Y = (v) => y0 + (yHi - v) / (yHi - yLo) * (y1 - y0);
   let s = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img">`;
-  s += `<line x1="${x0}" y1="${Y(1)}" x2="${x1}" y2="${Y(1)}" stroke="#999" stroke-dasharray="5 4"/><text x="6" y="${Y(1) + 4}" font-size="11" fill="#777">1.0</text>`;
-  s += `<line x1="${x0}" y1="${Y(0)}" x2="${x1}" y2="${Y(0)}" stroke="#ccc"/><text x="6" y="${Y(0) + 4}" font-size="11" fill="#777">0</text>`;
+  s += `<line x1="${x0}" y1="${Y(1)}" x2="${x1}" y2="${Y(1)}" stroke="#999" stroke-dasharray="5 4"/><text x="6" y="${Y(1) + 4}" font-size="11" fill="#888">1.0</text>`;
+  s += `<line x1="${x0}" y1="${Y(0)}" x2="${x1}" y2="${Y(0)}" stroke="#bbb"/><text x="6" y="${Y(0) + 4}" font-size="11" fill="#888">0</text>`;
   const band = m.q3.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ') + ' ' + m.q1.map((v, k) => X(m.t[m.t.length - 1 - k]).toFixed(1) + ',' + Y(m.q1[m.t.length - 1 - k]).toFixed(1)).join(' ');
   s += `<polygon points="${band}" fill="rgba(220,38,38,0.12)"/>`;
-  s += `<polyline fill="none" stroke="#b58900" stroke-width="1.8" points="${m.sp.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
+  const trapPts = [[0, 0], [m.trap[0], 0], [m.trap[1], 1], [m.trap[2], 1], [m.trap[3], 0], [m.durMs, 0]];
+  s += `<polyline fill="none" stroke="#b58900" stroke-width="2.2" points="${trapPts.map(p => X(p[0]).toFixed(1) + ',' + Y(p[1]).toFixed(1)).join(' ')}"/>`;
   s += `<polyline fill="none" stroke="#dc2626" stroke-width="2.2" points="${m.gy.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v).toFixed(1)).join(' ')}"/>`;
-  s += `<text x="${x0}" y="${H - 8}" font-size="11" fill="#555">time (ms) ->  yellow = setpoint, red = gyro, band = interquartile range</text></svg>`;
+  s += `<text x="${x0}" y="${H - 8}" font-size="11" fill="#888">time (ms) →　yellow = input model (trapezoid), red = gyro, band = interquartile range</text></svg>`;
   return s;
+}
+function svgStrip(m, arr, color, fill, scale) {
+  const W = 216, H = 110, x0 = 6, x1 = W - 6, y0 = 8, y1 = H - 8;
+  let vMax = 0.01, vMin = -0.01;
+  for (const v of arr) { const u = v / scale; vMax = Math.max(vMax, u); vMin = Math.min(vMin, u); }
+  const X = (ms) => x0 + ms / m.durMs * (x1 - x0), Y = (v) => y0 + (vMax - v) / (vMax - vMin) * (y1 - y0);
+  const area = arr.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v / scale).toFixed(1)).join(' ') + ` ${X(m.durMs).toFixed(1)},${Y(0).toFixed(1)} ${X(0).toFixed(1)},${Y(0).toFixed(1)}`;
+  let s = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img">`;
+  s += `<polygon points="${area}" fill="${fill}"/>`;
+  s += `<line x1="${x0}" y1="${Y(0)}" x2="${x1}" y2="${Y(0)}" stroke="#999"/>`;
+  s += `<polyline fill="none" stroke="${color}" stroke-width="1.6" points="${arr.map((v, k) => X(m.t[k]).toFixed(1) + ',' + Y(v / scale).toFixed(1)).join(' ')}"/>`;
+  const trapPts = [[0, 0], [m.trap[0], 0], [m.trap[1], 1], [m.trap[2], 1], [m.trap[3], 0], [m.durMs, 0]];
+  s += `<polyline fill="none" stroke="#b58900" stroke-width="1.4" stroke-dasharray="4 3" points="${trapPts.map(p => X(p[0]).toFixed(1) + ',' + Y(p[1] * vMax).toFixed(1)).join(' ')}"/></svg>`;
+  return s;
+}
+function proposalHtml(a) {
+  if (!a.proposal) return '';
+  const m = a.model;
+  if (a.proposal === 'F')
+    return `<p>While the input is held, I keeps accumulating against it (I pushback ${a.fTest ? a.fTest.againstPct.toFixed(0) : '—'}%${m ? `, gyro peak ${m.peak.toFixed(2)}` : ''}). This is the shape of F pushing too hard.<br><strong>→ Proposal: lower F</strong> (see the candidate above)</p>`;
+  if (a.proposal === 'D')
+    return `<p>After the input is released the gyro keeps overshooting the setpoint, yet the D output barely appears.<br><strong>→ Proposal: raise D</strong> (judge by the effective value = base x MasterGain; see the candidate and checks above)</p>`;
+  return `<p>On the rise the gyro lags the setpoint and the error persists${a.lagMs !== undefined ? ` (lag about ${a.lagMs.toFixed(0)} ms)` : ''}.<br><strong>→ Proposal: raise P</strong> (first confirm the filter delay in section 3 is not the main cause)</p>`;
 }
 function stepRespHtml(b) {
   const axN = ['Roll', 'Pitch', 'Yaw'];
   const parts = [];
   b.axes.forEach((a, i) => {
-    if (!a || (!a.resp && !a.model)) return;
-    let blk = `<h4>${axN[i]}</h4>`;
-    if (a.model) {
-      const m = a.model;
-      blk += `<p class="muted">Median model (n=${m.n}): cycles of large input aligned at onset, warped to the median length of ${m.durMs} ms, with the median taken at each point - one typical cycle. Median plateau ${m.plateau} deg/s, gyro peak ${m.peak.toFixed(2)}. The band is the interquartile range, the variation between cycles.</p>` + svgModel(a);
-    }
-    if (a.resp) {
-      const r = a.resp;
-      blk += `<p class="muted">Step response (n=${r.n}): sharp inputs (a plateau of 120 deg/s or more) are detected, aligned at the moment the input reaches half the plateau, and the gyro, divided by the plateau, is averaged. Each response is cut when its input leaves the plateau, so a reversal cannot fake a droop. 1.0 is exactly on command; above 1.0 is overshoot. ` +
-        `Peak <strong>${r.peak.toFixed(2)}</strong> (at ${r.peakMs} ms) / <strong>${r.endVal.toFixed(2)}</strong> at ${r.endMs} ms${r.rise90 !== null ? ` / reaches 0.9 at ${r.rise90} ms` : ''}.</p>` + svgStepResp(a);
-    }
-    parts.push(blk);
+    if (!a || !a.model) return;
+    const m = a.model;
+    const errBehind = m.sp.map((v, k) => v - m.gy[k]);
+    const dScale = Math.max(m.dMax, 0.05 * m.fMax, 1e-6);
+    const strips = [
+      { t: 'F: I pushback', svg: svgStrip(m, m.medI, '#7c3aed', 'rgba(124,58,237,0.45)', 1), note: 'accumulating downward = F excess' },
+      { t: 'D: D output', svg: svgStrip(m, m.medD, '#059669', 'rgba(5,150,105,0.40)', dScale), note: 'braking at the stop' },
+      { t: 'P: error (lag)', svg: svgStrip(m, errBehind, '#64748b', 'rgba(100,116,139,0.30)', 1), note: 'up = gyro behind' },
+    ];
+    const row = `<div style="display:flex;gap:8px;margin-top:8px">` + strips.map(st =>
+      `<div style="flex:1;min-width:0"><div style="font-size:12px;font-weight:600;margin-bottom:2px">${st.t}</div>${st.svg}<div style="font-size:11px;opacity:.75">${st.note}</div></div>`).join('') + `</div>`;
+    parts.push(`<h4>${axN[i]}</h4><p class="muted">Median model (n=${m.n}): cycles of large input aligned at onset, warped to the median length of ${m.durMs} ms, median taken at each point - one typical cycle. Median plateau ${m.plateau} deg/s, gyro peak ${m.peak.toFixed(2)}. The three strips below show how F, D and P work within the same cycle; the yellow dashed line is the input model.</p>`
+      + svgMountain(a) + row + proposalHtml(a));
   });
   if (!parts.length) return '';
-  return `<h4>Response shape (figures)</h4><p class="muted">The detail is the median model (one typical cycle); the overview is the step response (the average response to sharp inputs). Both are built from the same log and segment as the table above.</p>` + parts.join('');
+  return `<h4>Response shape (figures)</h4><p class="muted">Built from the same log and segment as the table above. The figures show the current state only; the proposal follows below each one.</p>` + parts.join('');
 }
 
 function render(r, fileName, logNote) {
@@ -8233,7 +8385,9 @@ function render(r, fileName, logNote) {
       pidRow('Roll', s.rollPID, cycMG), pidRow('Pitch', s.pitchPID, cycMG), pidRow('Yaw', s.yawPID, yawMG)]) +
     table([['Rates (rc_rates)', s.rcRates ? s.rcRates.join(' / ') : '—', 'Expo', s.rcExpo ? s.rcExpo.join(' / ') : '—'],
       ['Yaw precomp', s.yawPrecomp ? s.yawPrecomp.join(' / ') : '—', 'Yaw stop gain', s.yawStopGain ? s.yawStopGain.join(' / ') : '—'],
-      ['Governor PID', s.govPID ? s.govPID.join(' / ') : '—', 'debug mode', esc(s.debugMode || '—')]]) +
+      ['Governor PID', s.govPID ? s.govPID.join(' / ') : '—', 'debug mode', esc(s.debugMode || '—')],
+      ['I-term Relax', s.relax && s.relax.type !== null && s.relax.type !== undefined ? (['OFF', 'RP', 'RPY'][s.relax.type] || ('type ' + s.relax.type)) : '—',
+       'Relax cutoff (R/P/Y)', s.relax && s.relax.cutoff ? s.relax.cutoff.join(' / ') + ' Hz' : '—']]) +
     (s.profileChanges && s.profileChanges.length ? `<p class="muted">In-flight profile changes: ${s.profileChanges.map(p => `${f1(p.t, 0)}s: ${esc(p.label)} → ${esc(p.index)}`).join(', ')}</p>` : '') +
     `</section>`;
 
